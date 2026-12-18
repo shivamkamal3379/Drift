@@ -36,6 +36,7 @@ from drift import winput  # noqa: E402
 from drift.config import HISTORY_FILE  # noqa: E402
 
 FPS = 30
+HOTKEYS = ("ctrl+space", "ctrl+alt+space")   # Drift falls back to the second if the first is taken
 
 DEMO_TASKS = [
     "Open Notepad and write: Drift is an open-source AI agent for Windows. "
@@ -50,6 +51,21 @@ def history_count() -> int:
         return len(HISTORY_FILE.read_text(encoding="utf-8").splitlines())
     except OSError:
         return 0
+
+
+def window_pid(hwnd: int) -> int:
+    pid = wintypes.DWORD()
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def parent_pid(pid: int) -> int:
+    """Parent process id (the venv's pythonw.exe is a launcher that starts the real Python)."""
+    import subprocess as sp
+    out = sp.run(["powershell", "-NoProfile", "-Command",
+                  f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').ParentProcessId"],
+                 capture_output=True, text=True, creationflags=0x08000000).stdout.strip()
+    return int(out) if out.isdigit() else 0
 
 
 def drift_running() -> bool:
@@ -152,6 +168,7 @@ class Director:
         self.tick.setInterval(1000 // FPS)
         self.tick.timeout.connect(self._frame)
         self.frames = self.dropped = 0
+        self.drift_pids: set[int] = set()
         self.started = 0.0
 
     def _state(self, st):
@@ -190,10 +207,39 @@ class Director:
         task = self.tasks.pop(0)
         print("task:", task, flush=True)
         self.before = history_count()
-        winput.press("ctrl+space")
-        QTimer.singleShot(1100, lambda: self._type(task, 0))
+        self._open(task, list(HOTKEYS))
+
+    def drift_focused(self) -> bool:
+        """True only if the foreground window belongs to the Drift we started."""
+        pid = window_pid(ctypes.windll.user32.GetForegroundWindow())
+        if not pid or not self.proc:
+            return False
+        if pid in self.drift_pids:
+            return True
+        if pid == self.proc.pid or parent_pid(pid) == self.proc.pid:
+            self.drift_pids.add(pid)
+            return True
+        return False
+
+    def _open(self, task: str, hotkeys: list[str]):
+        if not hotkeys:
+            self.abort("Couldn't open Drift's text box (Ctrl+Space and Ctrl+Alt+Space both failed). "
+                       "Nothing was typed.")
+            return
+        winput.press(hotkeys[0])
+        QTimer.singleShot(1100, lambda: self._typed_if_focused(task, hotkeys))
+
+    def _typed_if_focused(self, task: str, hotkeys: list[str]):
+        if self.drift_focused():
+            self._type(task, 0)
+            return
+        print(f"  {hotkeys[0]} didn't focus the island, trying the next shortcut", flush=True)
+        self._open(task, hotkeys[1:])
 
     def _type(self, task: str, i: int):
+        if i % 8 == 0 and not self.drift_focused():   # never type into anything else
+            self.abort("Focus left Drift's island while typing. Stopped.")
+            return
         if i < len(task):        # one character per tick: human pace, and frames keep flowing
             winput.type_text(task[i])
             QTimer.singleShot(38, lambda: self._type(task, i + 1))
@@ -201,6 +247,9 @@ class Director:
         QTimer.singleShot(700, self._send)
 
     def _send(self):
+        if not self.drift_focused():
+            self.abort("Focus left Drift's island before Enter. Stopped.")
+            return
         winput.press("enter")
         self.deadline = time.monotonic() + 180
         QTimer.singleShot(1500, self._wait_done)
@@ -210,6 +259,11 @@ class Director:
             QTimer.singleShot(4000, self.next_task)    # let the answer show
         else:
             QTimer.singleShot(500, self._wait_done)
+
+    def abort(self, why: str):
+        print("STOPPED:", why, flush=True)
+        self.tasks.clear()
+        self.finish()
 
     def finish(self):
         self.tick.stop()

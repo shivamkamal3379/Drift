@@ -70,6 +70,8 @@ def run_gui(force_setup: bool = False) -> int:
         watcher = InputWatcher(on_hotkey, on_esc_twice, agent.on_user_key)
         watcher.start([("toggle", cfg.hotkey), ("voice", cfg.voice_hotkey)])
 
+    logging.info("hotkeys registered=%s failed=%s", watcher.registered, getattr(watcher, "failed", None))
+
     def quit_app():
         agent.request_stop("Quitting.")
         watcher.stop()
