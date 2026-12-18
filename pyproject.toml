@@ -10,8 +10,14 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-keywords = ["computer-use", "ai-agent", "windows", "claude", "voice", "automation", "desktop-agent"]
+keywords = ["computer-use", "ai-agent", "windows", "claude", "claude-code", "voice", "voice-assistant",
+    "automation", "desktop-agent", "windows-automation", "skydive-alternative", "gui-agent",
+    "ollama", "gemini", "openai", "llm", "pyside6"]
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Developers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Topic :: Desktop Environment",
@@ -26,6 +32,11 @@ dependencies = [
 [project.optional-dependencies]
 anthropic = ["anthropic>=1.0"]
 dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://github.com/shivamkamal3379/Drift"
+Issues = "https://github.com/shivamkamal3379/Drift/issues"
+Source = "https://github.com/shivamkamal3379/Drift"
 
 [project.scripts]
 drift = "drift.app:main"

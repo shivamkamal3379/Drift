@@ -1,7 +1,7 @@
-<h1 align="center">✦ Drift</h1>
+<h1 align="center">✦ Drift: open-source AI agent that uses your Windows PC by voice</h1>
 
 <p align="center"><b>Talk or type, and it uses your Windows PC for you.</b><br>
-An open-source voice and screen agent for Windows. Runs on your Claude Code login, or any vision model API.</p>
+An open-source <b>Skydive alternative for Windows</b>: a voice and screen agent (computer-use AI) that clicks, types and scrolls for you. Runs on your Claude Code login, or any vision model API: Claude, OpenAI, Gemini, Ollama.</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows" alt="Windows 10 and 11">
@@ -128,6 +128,20 @@ flowchart LR
 ```
 
 Each step sends one screenshot, resized to fit the model's limits so its pixel coordinates map straight back, along with the request and the results of the last actions. The model answers with one JSON object of up to six actions (`click`, `type`, `key`, `scroll`, `drag`, `open`, `wait`, `point`). Drift animates the companion to each target, performs the action and looks again, until the model says it is done. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
+
+## FAQ
+
+**Is there a Skydive for Windows?** OpenAI's Skydive launched on Mac only. Drift is an open-source, MIT-licensed alternative built for Windows 10 and 11 that works with the model you already use.
+
+**Does it need an API key?** No, if you have Claude Code: Drift uses your `claude` CLI login. Otherwise use an Anthropic, OpenAI, Gemini or OpenRouter key, or a local model.
+
+**Can it run fully offline or locally?** Yes. Use Ollama or LM Studio with a vision model such as `qwen2.5vl`. Screenshots then never leave your PC.
+
+**Is it safe to let an AI control my computer?** Drift asks before sending, deleting, paying or submitting, never types passwords, and stops at once on Esc twice or when you touch the mouse. It can still misclick, so try Dry run or Guide mode first on anything important. See [SECURITY.md](SECURITY.md).
+
+**How is it different from Claude computer use or OpenAI Operator?** Those are hosted products or API features. Drift is a self-hosted desktop app you can read, modify and point at any model.
+
+**Does it work on Mac or Linux?** Not yet. Drift is Windows-first (v0.1).
 
 ## Privacy
 
