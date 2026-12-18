@@ -913,8 +913,11 @@ class UI:
         self.settings_dlg = None
         self.overlay.show()
         self.island.show()
-        self.capture_excluded = win32ui.exclude_from_capture(int(self.overlay.winId()))
-        win32ui.exclude_from_capture(int(self.island.winId()))
+        # DRIFT_SHOW_IN_RECORDINGS=1 keeps the island visible to screen recorders (demos).
+        self.capture_excluded = False
+        if os.environ.get("DRIFT_SHOW_IN_RECORDINGS") != "1":
+            self.capture_excluded = win32ui.exclude_from_capture(int(self.overlay.winId()))
+            win32ui.exclude_from_capture(int(self.island.winId()))
         self._fg_timer = QTimer()
         self._fg_timer.setInterval(300)
         self._fg_timer.timeout.connect(self._track_foreground)

@@ -51,6 +51,8 @@ class Config:
                 for k, v in data.items():
                     if k in names:
                         setattr(cfg, k, v)
+                if "setup_done" not in data:   # config from before the setup window existed
+                    cfg.setup_done = True
             except Exception:
                 logging.exception("bad config file, using defaults")
         if cfg.mode not in MODES:

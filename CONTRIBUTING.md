@@ -38,3 +38,7 @@ The log is at `%USERPROFILE%\.drift\drift.log`.
 ## Reporting a bug
 
 Include your Windows version, the provider and model, the mode, what you asked, and the last lines of the log. **Remove anything private from the log first**, because it contains the model's replies.
+
+## Recording a demo
+
+`scripts/record_demo.py` records a real-time MP4 of Drift doing a few tasks (it types each request into the island the way a user would). It needs Qt Multimedia: `.\.venv\Scripts\pip install PySide6-Addons`. Quit Drift from the tray first, then run `.\.venv\Scripts\python scripts\record_demo.py`, or pass your own requests as arguments. Videos go to `promo/`, which is git-ignored.
