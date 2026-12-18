@@ -1,86 +1,163 @@
-# Drift
+<h1 align="center">✦ Drift</h1>
 
-An open-source, real-time computer-use agent. Tell it what you want, by typing or talking, and watch it operate your desktop. Inspired by the interaction style of OpenAI's Skydive for ChatGPT on Mac, but **Windows-first**, cross-platform, and **bring your own model**.
+<p align="center"><b>Talk or type, and it uses your Windows PC for you.</b><br>
+An open-source voice and screen agent for Windows. Runs on your Claude Code login, or any vision model API.</p>
 
-> Drift is an independent project. It is not affiliated with or endorsed by OpenAI.
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
+  <img src="https://img.shields.io/badge/models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20Ollama-8B7CFF" alt="Any model">
+</p>
 
+<!-- Add a demo GIF here: docs/demo.gif -->
+
+A small black island lives at the top of your screen, like the iPhone's Dynamic Island. **Click it and just talk**, or press **Ctrl+Space** to type. Say what you want ("open Notepad and write a shopping list", "find the cheapest flight to Delhi next Friday", "turn on dark mode"). Drift looks at your screen and a violet companion cursor flies to each spot, then clicks, types and scrolls until the task is done. Press **Esc twice** at any moment and everything stops.
+
+Desktop agents like OpenAI Skydive and [Freefall](https://github.com/walidboulanouar/freefall) put this on macOS first. Drift brings it to **Windows**, and it is **free to run if you already use Claude Code**: no API key is needed.
+
+## Features
+
+- **A Dynamic Island for Windows.** An always-on black pill at the top of the screen morphs with spring animations into a listening bar with a live waveform, a working status with a spinner and a stop button, a confirmation prompt, and the final answer. A click-through companion cursor flies to each spot before Drift acts.
+- **Click and talk.** One click on the island starts Windows voice typing, and Drift runs the request when you stop talking. **Ctrl+Space** types instead and **Ctrl+Shift+Space** talks from anywhere.
+- **Runs on your Claude Code login.** The default provider is the `claude` CLI, so your Claude subscription powers it and there is no key to manage. A warm Claude process starts before you finish typing.
+- **Or any model.** Anthropic API, OpenAI, Google Gemini, OpenRouter, Ollama, LM Studio, or any OpenAI-compatible server. Switch in Settings.
+- **Three modes.**
+  - **Drive** acts.
+  - **Dry run** shows the plan and touches nothing.
+  - **Guide** points at things and explains, and never acts.
+- **Instant commands with no model.** "scroll down", "new tab", "go back", "press ctrl+shift+t", "open notepad", "zoom in" run in milliseconds.
+- **Safe by default.** It asks before sending, deleting, paying or submitting. Esc twice stops it, and so does touching the mouse or keyboard while it works. It never types passwords, and on-screen text is treated as content, not instructions.
+- **Stays out of its own screenshots.** Drift's windows are excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), so the model only sees your apps.
+- **Small and hackable.** Python plus Qt (PySide6), about 2,500 lines. Adding a provider means writing one class.
+
+## Install (2 minutes)
+
+**1. Run one line** in PowerShell (Windows 10 2004+ or 11):
+
+```powershell
+irm https://raw.githubusercontent.com/shivamkamal3379/Drift/main/install.ps1 | iex
 ```
-> drift run "open Notepad and write a shopping list: milk, eggs, bread"
-  · Open Notepad via the Start menu.
-  ▶ key(win)
-  ▶ type('notepad')
-  ▶ key(enter)
-  ▶ wait(1.5s)
-  · Notepad is open, typing the list.
-  ▶ type('Shopping list\nmilk\neggs\nbread')
-[done] Wrote the shopping list in Notepad.  (2 steps)
+
+It downloads Drift to `%USERPROFILE%\Drift`, installs Python 3.12 with winget if you have no Python 3.10+, sets up an isolated `.venv`, adds **Drift** to the Start menu and desktop, and starts it.
+
+**2. Connect a model** in the setup window that opens. Pick one of three:
+
+| Option | What you need |
+|---|---|
+| **Claude Code CLI** *(recommended)* | [Claude Code](https://claude.com/claude-code) installed. Run `claude` once in a terminal to sign in. Drift uses that login, so **no API key** is needed. |
+| **API key** | A key for Anthropic, OpenAI, Gemini, OpenRouter or any OpenAI-compatible server. Drift saves it to `.env` in the Drift folder, which is git-ignored. |
+| **Local model** | [Ollama](https://ollama.com) or LM Studio with a vision model (e.g. `ollama pull qwen2.5vl`). Nothing leaves your PC. |
+
+Click **Test and start**. Drift checks the model really answers, then (if you leave the box ticked) starts with Windows from then on.
+
+**3. Use it.** A black island sits at the top of your screen. **Click it and say what you want.**
+
+<details>
+<summary>Prefer git, or want to set keys by hand?</summary>
+
+```powershell
+git clone https://github.com/shivamkamal3379/Drift
+cd Drift
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
+
+To set keys yourself, copy [`.env.example`](.env.example) to `.env` and fill in the one you use, e.g. `OPENAI_API_KEY=sk-...`. Real environment variables also work. Run setup again any time: right-click the island > **Set up Drift**, or `.\.venv\Scripts\python -m drift --setup`.
+
+Installer options: `-NoLaunch` (install only), `-WithAnthropicSdk` (add the official `anthropic` package), `-Dir D:\Apps\Drift` (another folder).
+</details>
+
+## Use it
+
+| Do this | How |
+|---|---|
+| Talk | **Click the island** at the top of the screen, or **Ctrl+Shift+Space** |
+| Type | **Ctrl+Space** |
+| Switch mode | **Tab** while typing, the mode chip on the island, or right-click > Mode |
+| Stop everything | the red ■ on the island, **Esc Esc**, or touch the mouse or keyboard |
+| Settings, history, log | **Right-click the island** (or the tray icon) |
+
+Try:
+
+- `open notepad and write a haiku about monsoon`
+- `search youtube for lo-fi beats and play the first result`
+- `what's the largest file in my Downloads folder?` (in Guide mode it shows you where to look)
+- `turn on dark mode`
+
+From a terminal (handy for testing; dry run by default):
+
+```powershell
+.\.venv\Scripts\python -m drift --task "open notepad and type hello" --mode dry-run
+.\.venv\Scripts\python -m drift --task "open notepad and type hello" --live
+```
+
+## Choose a model
+
+Pick one in the setup window, or later with right-click > **Settings**. Keys come from environment variables, the git-ignored `.env` file, or Windows Credential Manager (Settings > API key). They are never committed.
+
+| Provider | Setting | Key | Notes |
+|---|---|---|---|
+| Claude Code CLI *(default)* | `claude-cli` | none, uses your Claude login | Model alias: `opus` (default), `sonnet`, `haiku`, `fable` |
+| Anthropic API | `anthropic` | `ANTHROPIC_API_KEY` | Default `claude-opus-5-5`. Install with `.\install.ps1 -WithAnthropicSdk` |
+| OpenAI | `openai` | `OPENAI_API_KEY` | Any vision model |
+| Google Gemini | `gemini` | `GEMINI_API_KEY` | Any Gemini model |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | Hundreds of models |
+| Ollama (local) | `ollama` | none | e.g. `qwen2.5vl`. Nothing leaves your PC |
+| LM Studio (local) | `lmstudio` | none | Any vision model you load |
+| Other | `openai-compatible` | `OPENAI_COMPATIBLE_API_KEY` | Set the Base URL |
+
+**Effort** (Claude only) trades speed for depth. `low` is the default and answers fastest.
+
+> **Smart App Control:** Qt (PySide6) loads fine with it on. If Windows blocks the Anthropic SDK's compiled parts ("An Application Control policy has blocked this file"), use the `claude-cli` provider, which needs no compiled extras.
 
 ## How it works
 
-Every step Drift takes a screenshot, sends it to a vision model together with your goal and its action log, and receives a **batch** of actions (click, type, key chords, scroll, drag, wait). Batching several confident actions per model call is what makes it feel fast. Then it re-observes and repeats until the model says it is done.
-
-- **Windows-first**: per-monitor DPI awareness (correct clicks on 125%/150% displays), Start-menu-aware prompting, clipboard paste for Unicode text.
-- **Pluggable models**: Anthropic, OpenAI, or any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, OpenRouter). Plain-JSON action protocol, so no provider-specific tool-calling needed.
-- **Steerable**: type a follow-up while it works and it is picked up before the next step. Type `stop` to cancel.
-- **Safe by default**: the model flags irreversible actions as risky (sending, deleting, buying, posting) and you confirm each one. Mouse-in-corner fail-safe. Never types passwords or codes; it asks you. On-screen text is treated as data, not instructions.
-- **Voice (experimental)**: local push-to-talk transcription with faster-whisper.
-
-## Install
-
-```bash
-pip install "drift-agent[anthropic]"      # or [openai], or [all]
-# until it is on PyPI:
-pip install "git+https://github.com/<you>/drift.git#egg=drift-agent[anthropic]"
+```mermaid
+flowchart LR
+    U[You: voice or text<br/>Ctrl+Space] --> A
+    S[Screenshot<br/>primary display] --> A
+    A[Agent loop] -->|image + status| M[Model<br/>Claude CLI / any API]
+    M -->|JSON: say, actions, done| A
+    A --> G{Risky?}
+    G -->|ask you| C[Confirm bar]
+    G -->|no| E[Executor<br/>SendInput]
+    C --> E
+    E --> W[Windows apps]
+    W -->|next screenshot| S
+    K[Esc Esc / your mouse or keys] -.->|stop| A
 ```
 
-Python 3.10+. Set a key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), then:
+Each step sends one screenshot, resized to fit the model's limits so its pixel coordinates map straight back, along with the request and the results of the last actions. The model answers with one JSON object of up to six actions (`click`, `type`, `key`, `scroll`, `drag`, `open`, `wait`, `point`). Drift animates the companion to each target, performs the action and looks again, until the model says it is done. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
-```bash
-drift doctor                                   # check your setup
-drift run "open the Calculator and compute 17*23"
-drift chat                                     # interactive, steer mid-task
-drift chat --voice                             # push-to-talk
-drift run --dry-run "..."                      # print planned actions, execute nothing
-```
+## Privacy
 
-### Choosing a model
+- Screenshots of your **primary display** go to the model provider you choose, only while a task runs. With Ollama or LM Studio nothing leaves your PC.
+- No telemetry. History (`%USERPROFILE%\.drift\history.jsonl`) and the log stay on your machine.
+- Drift's own windows never appear in the screenshots.
 
-```bash
-drift run --provider anthropic --model claude-sonnet-4-5 "..."
-drift run --provider openai --model gpt-4.1 "..."
-drift run --provider ollama --model qwen2.5vl "..."          # fully local
-drift run --provider openai --base-url https://openrouter.ai/api/v1 --model <id> "..."
-```
+## Limits (v0.1)
 
-Defaults can be set with `DRIFT_PROVIDER`, `DRIFT_MODEL`, `DRIFT_BASE_URL`. Accuracy depends heavily on the model's visual grounding; small local models will miss small targets.
-
-### Confirmation modes
-
-`--confirm risky` (default) asks only for actions the model flags as risky. `always` asks before every action. `never` runs unattended: use it only in a throwaway VM.
-
-## Safety, honestly
-
-Drift controls your real mouse and keyboard and sends screenshots of your **entire screen** to the model provider you choose. Close anything sensitive first, prefer a separate user account or VM for anything unattended, and read each confirmation prompt. Model-flagged "risky" is a best effort, not a guarantee. Prompt injection from web pages and documents is a real risk for every computer-use agent; Drift's prompt tells the model to ignore it, which reduces but does not eliminate the problem.
+- Primary display only.
+- It can't act on windows running as administrator unless Drift itself runs as administrator, because Windows blocks that input.
+- Voice uses Windows voice typing (Win+H), which needs a microphone and, for most languages, an internet connection.
+- Like every screen agent it can misclick. Use Dry run or Guide mode first on anything important.
 
 ## Roadmap
 
-- Streaming/partial-plan execution (start step one while the model is still planning)
-- Always-on-top overlay showing the cursor target and live plan
-- Global hotkey to stop, plus a wake hotkey for voice
-- Accessibility-tree (UIA) grounding on Windows to complement pixels
-- Per-app allow/deny lists; macOS and Linux polish
-- PyPI release
+- [ ] UI Automation element tree as extra context (fewer misclicks, works in the background)
+- [ ] Multi-monitor support
+- [ ] Local Whisper speech-to-text
+- [ ] Signed installer (MSI / winget)
+- [ ] MCP server so other agents can drive Drift
 
-## Development
+Ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-```bash
-pip install -e ".[dev]"
-pytest -q
-```
+## Credits
 
-Tests use fake screen, controller and model, so they run headless on any OS. PRs welcome.
+Inspired by [Freefall](https://github.com/walidboulanouar/freefall) (MIT) for macOS. Drift is an independent Windows implementation written from scratch and shares no code with it. It is not affiliated with OpenAI, Anthropic or the Freefall project.
+
+If Drift saves you a few clicks, **a ⭐ helps others find it.**
 
 ## License
 
-MIT
+[MIT](LICENSE)

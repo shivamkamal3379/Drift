@@ -1,0 +1,58 @@
+"""Hands out model sessions, keeping one Claude CLI process warm ahead of time."""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+from .config import WORK_DIR, Config
+from .prompts import SYSTEM_PROMPT
+from .providers import BrainError, Session, make_session  # noqa: F401  (re-export)
+
+log = logging.getLogger("drift.brain")
+
+
+class Brain:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self._spare: Session | None = None
+        self._spare_key = None
+        self._lock = threading.Lock()
+
+    def _key(self):
+        c = self.cfg
+        return (c.provider, c.model, c.effort, c.claude_path, c.base_url)
+
+    def prewarm(self) -> None:
+        """Start the slow Claude CLI ahead of time; API providers need no warm-up."""
+        if self.cfg.provider != "claude-cli":
+            return
+
+        def _start():
+            with self._lock:
+                if self._spare and self._spare.alive() and self._spare_key == self._key():
+                    return
+                if self._spare:
+                    self._spare.kill()
+                try:
+                    self._spare = make_session(self.cfg, SYSTEM_PROMPT, WORK_DIR)
+                    self._spare_key = self._key()
+                except Exception as e:
+                    log.warning("prewarm failed: %s", e)
+                    self._spare = None
+        threading.Thread(target=_start, daemon=True, name="prewarm").start()
+
+    def take(self) -> Session:
+        with self._lock:
+            s, key, self._spare = self._spare, self._spare_key, None
+        if s and s.alive() and key == self._key() and time.monotonic() - getattr(s, "started", 0) < 3600:
+            return s
+        if s:
+            s.kill()
+        return make_session(self.cfg, SYSTEM_PROMPT, WORK_DIR)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._spare:
+                self._spare.kill()
+                self._spare = None
