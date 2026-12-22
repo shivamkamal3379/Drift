@@ -58,8 +58,13 @@ SETTINGS_PAGE = re.compile(r"^ms-settings:[\w-]*$", re.I)
 MOUSE_TAKEOVER_PX = 40
 CONTEXT_SECONDS = 15 * 60
 GUIDE_WAIT_SECONDS = 120
+LOAD_MAX = 4.0              # longest wait for a page or an app to appear
+LOAD_BEGINS = 1.5           # nothing new after this long: look anyway
 ENTER_VK = 0x0D
 APPROVAL_SECONDS = 90
+BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe"}
+LOADS_PAGE = {_combo(k) for k in ("enter", "f5", "ctrl+r", "alt+left", "alt+right", "ctrl+enter")}
+_SAY = re.compile(r'"say"\s*:\s*("(?:[^"\\]|\\.)*")')
 
 
 class Stopped(Exception):
@@ -90,6 +95,7 @@ class Agent:
         self._user_enter = threading.Event()
         self._recent: deque[tuple[float, str, str]] = deque(maxlen=3)
         self._approved: dict[str, float] = {}    # allowed by the user but not done yet
+        self._said = False                       # this step's "say" is already on the island
 
     # ------------------------------------------------------------ control
     def request_stop(self, reason: str = "Stopped.") -> None:
@@ -155,18 +161,48 @@ class Agent:
             self._check()
             time.sleep(0.04)
 
-    def _settle(self, most: float | None = None) -> None:
-        """Wait until the screen stops changing, so slow pages get time and fast ones cost none."""
-        end = time.monotonic() + (self.cfg.settle_max if most is None else most)
+    def _settle(self, most: float | None = None, loading: bool = False, before=None) -> None:
+        """Wait until the screen stops changing, so slow pages get time and fast ones cost none.
+
+        `loading`: something new should appear (a page, an app), so also wait for that to begin and for
+        a browser page to be more than empty. `before` is how the screen looked before the action."""
+        start = time.monotonic()
+        end = start + (most or (LOAD_MAX if loading else self.cfg.settle_max))
         self._sleep(0.12)
-        last, quiet = screen.glance(), 0
+        last = screen.glance()
+        before = before or last
+        appeared, quiet_since = False, time.monotonic()
         while time.monotonic() < end:
             self._sleep(0.08)
             now = screen.glance()
-            quiet = quiet + 1 if screen.changed_pixels(last, now) < 40 else 0
+            if screen.changed_pixels(last, now) >= 40:
+                quiet_since = time.monotonic()
             last = now
-            if quiet >= 2:
+            t = time.monotonic()
+            if loading and not appeared:
+                appeared = screen.changed_pixels(before, now) > now.width * now.height * 0.02
+                if not appeared and t - start < LOAD_BEGINS:
+                    continue
+            if t - quiet_since >= (0.4 if loading else 0.2) and not self._page_is_empty(last):
                 return
+
+    @staticmethod
+    def _page_is_empty(view) -> bool:
+        """A browser that shows nothing but one color is still loading."""
+        return screen.is_blank(view) and screen.foreground_process() in BROWSERS
+
+    def _show_say(self, partial: str) -> None:
+        """Show what Drift is about to do as soon as the model has written it, not when the reply is complete."""
+        m = _SAY.search(partial)
+        if not m or self._said:
+            return
+        self._said = True
+        try:
+            say = str(json.loads(m.group(1), strict=False)).strip()
+        except ValueError:
+            return
+        if say and not self.stop_event.is_set() and not self._steer:
+            self.ui.status(say, working=True, step=self._steps)
 
     # ------------------------------------------------------------ entry
     def start(self, task: str, mode: str) -> None:
@@ -242,6 +278,8 @@ class Agent:
 
     def _ask(self, content: list[dict], task: str, mode: str, journal: list[str]) -> str:
         """Ask the model; if its session died, continue once in a new one."""
+        self._said = False
+        self._session.on_partial = self._show_say
         try:
             return self._session.ask(content, cancelled=self.stop_event.is_set)
         except BrainError as e:
@@ -251,6 +289,8 @@ class Agent:
             self.ui.status("Reconnecting to the model…", working=True)
             self._session.kill()
             self._session = self.brain.fresh()
+            self._said = False
+            self._session.on_partial = self._show_say
             recap = [f"User request: {task}", f"Mode: {mode}",
                      "You are picking up this task halfway. Done so far:",
                      *(f"- {j}" for j in journal[-12:] or ["(nothing yet)"])]
@@ -344,8 +384,8 @@ class Agent:
                 if len(recent) == 3 and len(set(recent)) == 1 and actions:
                     results.append("You have repeated the same actions three times with no progress. "
                                    "Try something different or stop with done=true.")
-                if actions:
-                    self._settle()
+                if actions and str(actions[-1].get("do", "")).lower() != "wait":
+                    self._settle(loading=_loads(actions[-1]), before=shot.thumb)
                 before = shot.thumb if acted else None
             except Replan:
                 continue
@@ -533,7 +573,7 @@ class Agent:
                 return self._open(str(a.get("target") or ""))
             if kind == "wait":
                 self.executing = False
-                self._sleep(min(_num(a.get("seconds"), 1), 10))
+                self._wait(min(_num(a.get("seconds"), 1), 10))
                 return "waited"
             return f"unknown action {kind!r} ignored"
         except (ValueError, TypeError) as e:
@@ -541,6 +581,20 @@ class Agent:
         finally:
             self.executing = False
             self.ui.passthrough(False)
+
+    def _wait(self, seconds: float) -> None:
+        """The model's own "wait": over as soon as something new has appeared and come to rest."""
+        end, first = time.monotonic() + seconds, screen.glance()
+        last, appeared, quiet_since = first, False, time.monotonic()
+        while time.monotonic() < end:
+            self._sleep(0.1)
+            now = screen.glance()
+            if screen.changed_pixels(last, now) >= 40:
+                quiet_since = time.monotonic()
+            last = now
+            appeared = appeared or screen.changed_pixels(first, now) > now.width * now.height * 0.02
+            if appeared and time.monotonic() - quiet_since >= 0.5 and not self._page_is_empty(now):
+                return
 
     def _type(self, text: str) -> str:
         shown = text.strip().replace("\n", " ")
@@ -560,7 +614,7 @@ class Agent:
         self.ui.status(f"Opening {target}", working=True)
         if re.match(r"^https?://", target, re.I):
             webbrowser.open(target)
-            self._wait_new_window(2.0)
+            self._wait_new_window(1.0)       # often a new tab in a window that is already there
             return f"opened {target} in the browser"
         if SETTINGS_PAGE.match(target) or (os.path.isabs(target) and os.path.exists(target)):
             apps.launch(target)
@@ -574,7 +628,7 @@ class Agent:
                     webbrowser.open(path)
                 else:
                     apps.launch(path)
-                self._wait_new_window(2.0 if kind == "site" else 4.0)
+                self._wait_new_window(1.0 if kind == "site" else 4.0)
                 return f"opened {target}"
             except OSError as e:
                 log.info("direct launch of %s failed: %s", target, e)
@@ -598,6 +652,13 @@ class Agent:
 
 
 MODE_WORD = {"dry-run": "Dry run", "guide": "Guide"}
+
+
+def _loads(a: dict) -> bool:
+    """Does this action usually bring up a new page or window?"""
+    kind = str(a.get("do", "")).lower()
+    return (kind == "open" or (kind == "type" and str(a.get("text", "")).endswith("\n"))
+            or (kind == "key" and _combo(str(a.get("keys") or "")) in LOADS_PAGE))
 
 
 def _num(v, default: float = 0) -> float:

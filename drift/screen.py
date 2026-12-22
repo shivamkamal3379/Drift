@@ -113,6 +113,14 @@ def changed_pixels(a: Image.Image | None, b: Image.Image | None) -> int:
     return sum(hist[17:])
 
 
+def is_blank(view: Image.Image) -> bool:
+    """Is the middle of the screen practically one color?"""
+    w, h = view.size
+    hist = view.crop((w // 5, h // 5, w * 4 // 5, h * 4 // 5)).histogram()
+    top = max(range(256), key=hist.__getitem__)
+    return sum(hist[max(0, top - 4):top + 5]) > 0.985 * sum(hist)
+
+
 def foreground_window() -> int:
     return user32.GetForegroundWindow() or 0
 

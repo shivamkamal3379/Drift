@@ -15,12 +15,13 @@
 #>
 param(
     [switch]$NoLaunch,          # install only, don't start Drift
+    [switch]$NoVoice,           # don't download the voice model now (Drift does it when you first talk)
     [string]$Dir = "",          # where to put Drift for the one-line install
     [switch]$NoShortcuts        # skip the Start menu and desktop shortcuts
 )
 
 function Install-Drift {
-    param([bool]$NoLaunch, [string]$Dir, [bool]$NoShortcuts)
+    param([bool]$NoLaunch, [bool]$NoVoice, [string]$Dir, [bool]$NoShortcuts)
     $ErrorActionPreference = "Stop"
     $repo = "shivamkamal3379/Drift"
 
@@ -102,6 +103,13 @@ function Install-Drift {
     $ErrorActionPreference = $before
     if ($pipExit -ne 0) { throw "pip install failed (see above)." }
 
+    # ---- voice ------------------------------------------------------------
+    if (-not $NoVoice) {
+        Say "Getting the voice model (about 250 MB, only once)"
+        & $venvPy -m drift --get-voice
+        if ($LASTEXITCODE -ne 0) { Say "That didn't work now. Drift will try again when you first talk to it." "Yellow" }
+    }
+
     # ---- 4. shortcuts -----------------------------------------------------
     $pythonw = Join-Path $root ".venv\Scripts\pythonw.exe"
     $shell = New-Object -ComObject WScript.Shell
@@ -133,4 +141,4 @@ function Install-Drift {
     Write-Host ""
 }
 
-Install-Drift -NoLaunch ([bool]$NoLaunch) -Dir "$Dir" -NoShortcuts ([bool]$NoShortcuts)
+Install-Drift -NoLaunch ([bool]$NoLaunch) -NoVoice ([bool]$NoVoice) -Dir "$Dir" -NoShortcuts ([bool]$NoShortcuts)

@@ -20,7 +20,7 @@ Desktop agents like OpenAI Skydive and [Freefall](https://github.com/walidboulan
 ## Features
 
 - **A Dynamic Island for Windows.** A small black pill at the top of the screen morphs with spring animations into a listening bar, a live status that hugs its text, a permission prompt and the final answer (with Copy). A companion cursor glides to each spot before Drift acts. At rest it uses under 1% of one CPU core, lets clicks through around its edges, and steps aside for full-screen videos, games and slides.
-- **Click and talk.** One click on the island starts Windows voice typing, and Drift runs the request when you stop talking. **Ctrl+Space** types instead and **Ctrl+Shift+Space** talks from anywhere.
+- **Click and talk.** One click and Drift listens. Your words appear in the island as you speak, and it starts when you stop talking. Speech is recognized **on your PC** with Whisper, in English, Hindi and many other languages: no Windows dictation window, no audio sent anywhere. **Ctrl+Space** types instead and **Ctrl+Shift+Space** talks from anywhere.
 - **Change your mind mid-task.** Click the island while it works and say "no, the blue one". Drift holds still while you talk, drops what it had queued and follows the new instruction.
 - **Follow-ups just work.** "Search lo-fi on YouTube", then "play the second one": Drift remembers your last few requests for 15 minutes.
 - **Runs on your Claude Code login.** The default provider is the `claude` CLI, so your Claude subscription powers it and there is no key to manage. A warm Claude process starts before you finish typing.
@@ -42,7 +42,7 @@ Desktop agents like OpenAI Skydive and [Freefall](https://github.com/walidboulan
 irm https://raw.githubusercontent.com/shivamkamal3379/Drift/main/install.ps1 | iex
 ```
 
-It downloads Drift to `%USERPROFILE%\Drift`, installs Python 3.12 with winget if you have no Python 3.10+, sets up an isolated `.venv`, adds **Drift** to the Start menu and desktop, and starts it.
+It downloads Drift to `%USERPROFILE%\Drift`, installs Python 3.12 with winget if you have no Python 3.10+, sets up an isolated `.venv`, fetches the voice model (about 250 MB, once), adds **Drift** to the Start menu and desktop, and starts it.
 
 **2. Connect a model** in the setup window that opens. Pick one of three:
 
@@ -67,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 To set keys yourself, copy [`.env.example`](.env.example) to `.env` and fill in the one you use, e.g. `OPENAI_API_KEY=sk-...`. Real environment variables also work. Run setup again any time: right-click the island > **Set up Drift**, or `.\.venv\Scripts\python -m drift --setup`.
 
-Installer options: `-NoLaunch` (install only), `-Dir D:\Apps\Drift` (another folder).
+Installer options: `-NoLaunch` (install only), `-NoVoice` (skip the voice model for now), `-Dir D:\Apps\Drift` (another folder).
 </details>
 
 ## Use it
@@ -153,6 +153,7 @@ Each step sends one screenshot, resized to fit the model's limits so its pixel c
 
 - Screenshots of your **primary display** go to the model provider you choose, only while a task runs. With Ollama or LM Studio nothing leaves your PC.
 - For follow-ups, the text of your last few requests and answers (up to 15 minutes old) goes along with a new one.
+- Your voice is turned into text on your PC and never saved or sent. Only the text goes to the model.
 - No telemetry. History (`%USERPROFILE%\.drift\history.jsonl`) and the log stay on your machine.
 - Drift's own windows never appear in the screenshots.
 
@@ -160,14 +161,13 @@ Each step sends one screenshot, resized to fit the model's limits so its pixel c
 
 - Primary display only.
 - It can't act on windows running as administrator unless Drift itself runs as administrator, because Windows blocks that input.
-- Voice uses Windows voice typing (Win+H), which needs a microphone and, for most languages, an internet connection.
+- Voice needs a microphone and about 500 MB of memory while in use (freed after 10 quiet minutes). If names come out wrong, set your languages in Settings > I speak, e.g. `en, hi`. You can switch back to Windows voice typing there too.
 - Like every screen agent it can misclick. Use Dry run or Guide mode first on anything important.
 
 ## Roadmap
 
 - [ ] UI Automation element tree as extra context (fewer misclicks, works in the background)
 - [ ] Multi-monitor support
-- [ ] Local Whisper speech-to-text
 - [ ] Signed installer (MSI / winget)
 - [ ] MCP server so other agents can drive Drift
 

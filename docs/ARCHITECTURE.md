@@ -16,6 +16,7 @@ drift/
   hooks.py         RegisterHotKey + WH_KEYBOARD_LL on their own thread (Esc twice, takeover)
   win32ui.py       window styles: click-through, excluded from capture, focus handling
   apps.py          installed apps, known folders and sites by name ("vs code" -> Visual Studio Code)
+  speech.py        microphone (winmm) and Whisper (ONNX Runtime): speech to text on this PC
   instant.py       instant commands that need no model
   brain.py         hands out model sessions, keeps a Claude CLI process warm
   providers/       one file per model backend
@@ -48,7 +49,7 @@ drift/
    - **fly:** the companion animates to the target and the agent thread waits for the animation.
    - **execute** through `winput`.
    While Drift acts, `ui.passthrough(True)` makes the island click-through, so a click under it reaches the app.
-6. The agent waits until the screen stops changing (`_settle`, at most `settle_max` seconds). If nothing changed at all, the model is told so. Then it repeats until `done`, `max_steps`, a stop or a takeover.
+6. The agent waits until the screen stops changing (`_settle`, at most `settle_max` seconds). After opening a page or an app it also waits for that to appear, up to 4 s, so the model isn't asked about an empty page. If nothing changed at all, the model is told so. Then it repeats until `done`, `max_steps`, a stop or a takeover.
 
 If a model session dies mid-task, `_ask` starts one new session with a recap and carries on.
 
@@ -59,6 +60,16 @@ Opening the island while a task runs calls `Agent.pause()`; the agent thread hol
 ## Drawing
 
 Both windows redraw only the area that changed and run their 60 fps timer only while something moves. The overlay is hidden when it has nothing to show. The island polls the cursor and is click-through (`WS_EX_TRANSPARENT`) unless the cursor is on the visible pill.
+
+## Voice
+
+`speech.Listener` records 16 kHz sound, tells speech from the room's noise by loudness, and runs Whisper small (int8) in ONNX Runtime. Three things keep it quick:
+
+- Whisper normally processes 30 seconds whatever was said, because its position table is fixed in the file. `_any_length()` turns that table into an input when loading, so a short sentence takes about 0.2 s in the encoder instead of 1.6 s, with the same text.
+- Recognition starts after 0.3 s of silence, before it is certain that the user is done. If they go on, the result is only a preview.
+- A closed sentence is sent after `voice_pause` (0.8 s); after "open Chrome and" it waits twice as long.
+
+The model is downloaded once to `~/.drift/models` from a fixed revision and checked against SHA-256 sums. It loads when the mouse reaches the island and is unloaded after 10 quiet minutes.
 
 ## Stopping
 

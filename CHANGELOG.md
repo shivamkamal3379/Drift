@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0
+
+**New**
+- Drift hears you itself: speech is recognized on your PC with Whisper, in many languages. The Windows dictation window no longer appears. The installer fetches the model once (about 250 MB).
+- Your words appear in the island while you speak, and the waveform follows your real voice.
+- The orb keeps moving gently at rest, and the island is slimmer while it works.
+
+**Faster**
+- The request starts about a second sooner after you stop talking.
+- Pages and apps are waited for by watching the screen, instead of fixed waits and extra "still loading" steps.
+- What Drift is about to do shows about a second earlier, while the model is still writing.
+
 ## 0.2.0
 
 **New**

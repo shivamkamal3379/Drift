@@ -46,7 +46,7 @@ def main() -> None:
     for title, state, text, icon in STATES:
         isl.step = 2 if state == "work" else 0
         isl.set_state(state, text, icon=icon)
-        isl._voice["on"] = state == "listen"
+        isl._voice["on"] = state == "listen"         # draws the waveform; no microphone is opened
         wait(1.1)
         h = int(isl.rect_.height()) + 26
         img = QImage(isl.W * SCALE, h * SCALE, QImage.Format.Format_ARGB32_Premultiplied)

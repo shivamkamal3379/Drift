@@ -26,10 +26,10 @@ def ui(pc, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(island_mod.win32ui, "force_foreground", lambda hwnd: None)
     monkeypatch.setattr(island_mod.win32ui, "is_fullscreen", lambda hwnd: False)
     app = QApplication.instance() or QApplication([])
-    u = island_mod.UI(Config(instant_commands=False), app)
+    u = island_mod.UI(Config(instant_commands=False, voice_engine="windows"), app)      # never a real microphone
     u.island._mouse.stop()
     yield u
-    for t in (u._fg_timer, u._top_timer, u.island._tick, u.overlay._timer, u.island._collapse_timer):
+    for t in (u._fg_timer, u._top_timer, u.island._tick, u.island._breath, u._voice_rest, u.overlay._timer, u.island._collapse_timer):
         t.stop()
     u.tray.hide()
     u.island.close()
@@ -185,7 +185,7 @@ def test_closing_at_once_never_starts_voice_in_another_app(ui, pc):  # noqa: F81
 
 def test_typing_by_hand_while_listening_never_sends_by_itself(ui, pc, monkeypatch):  # noqa: F811
     monkeypatch.setattr(winput, "modifiers_down", lambda: False)
-    ui.cfg.voice_pause_seconds = 0.2
+    ui.cfg.voice_pause = -0.8
     listen(ui, pc)
     assert until(lambda: bool(ui.island._voice["on"]))
     ui.island.type_by_hand()
@@ -196,7 +196,7 @@ def test_typing_by_hand_while_listening_never_sends_by_itself(ui, pc, monkeypatc
 
 def test_dictated_text_still_sends_itself(ui, pc, monkeypatch):  # noqa: F811
     monkeypatch.setattr(winput, "modifiers_down", lambda: False)
-    ui.cfg.voice_pause_seconds = 0.2
+    ui.cfg.voice_pause = -0.8
     ui.agent = Agent(ui.cfg, FakeBrain(FakeSession([{"done": True, "answer": "hi"}])), ui)
     ui.island.open_input(True)
     assert until(lambda: bool(ui.island._voice["on"]))
@@ -254,3 +254,91 @@ def test_window_styles_change_only_on_the_gui_thread(ui, monkeypatch):
     t.start()
     assert until(lambda: len(seen) == 2) and seen == [(threading.get_ident(), True), (threading.get_ident(), False)]
     t.join()
+
+
+class FakeListener:
+    made = []
+
+    def __init__(self, on_level, on_text, on_done, on_error, languages, pause):
+        self.on_level, self.on_text, self.on_done, self.on_error = on_level, on_text, on_done, on_error
+        self.languages, self.cancelled, self.finished = languages, False, False
+        FakeListener.made.append(self)
+
+    def start(self):
+        return self
+
+    def cancel(self):
+        self.cancelled = True
+
+    def finish(self):
+        self.finished = True
+
+
+@pytest.fixture
+def ears(ui, monkeypatch):
+    from drift import speech
+    FakeListener.made = []
+    monkeypatch.setattr(speech, "Listener", FakeListener)
+    monkeypatch.setattr(speech, "installed", lambda: True)
+    ui.cfg.voice_engine, ui.cfg.voice_languages = "local", "en, hi"
+    return FakeListener.made
+
+
+def test_talking_needs_no_windows_dictation(ui, pc, ears):  # noqa: F811
+    ui.agent = Agent(ui.cfg, FakeBrain(FakeSession([{"done": True, "answer": "Playing"}])), ui)
+    ui.island.open_input(True)
+    ears[0].on_level(0.5)
+    ears[0].on_text("play lo-fi")
+    assert until(lambda: ui.island.edit.text() == "play lo-fi") and ui.island.state == "listen"
+    assert ears[0].languages == ["en", "hi"] and ui.island._level > 0
+    ears[0].on_done("Play lo-fi music.")
+    assert until(state(ui, "answer")) and ui.island.text == "Playing"
+    assert pc.did == [], "no Win+H, no keys at all"
+
+
+def test_silence_closes_the_box(ui, pc, ears):  # noqa: F811
+    listen(ui, pc)
+    ears[0].on_done("")
+    assert until(state(ui, "idle"))
+
+
+def test_escape_turns_the_microphone_off(ui, pc, ears):  # noqa: F811
+    listen(ui, pc)
+    ui.island.close_input()
+    ears[0].on_done("too late")
+    until(lambda: False, 0.1)
+    assert ears[0].cancelled and ui.island.state == "idle" and not ui.agent.busy
+
+
+def test_enter_while_talking_sends_the_whole_sentence(ui, pc, ears):  # noqa: F811
+    listen(ui, pc)
+    ears[0].on_text("open")
+    until(lambda: False, 0.1)
+    ui.island._submit()
+    assert ears[0].finished and ui.island.state == "listen" and not ui.agent.busy
+
+
+def test_a_missing_microphone_leaves_a_box_to_type_in(ui, pc, ears):  # noqa: F811
+    listen(ui, pc)
+    ears[0].on_error("No microphone found. Plug one in.")
+    assert until(state(ui, "type")) and "microphone" in ui.island.edit.placeholderText()
+
+
+def test_the_voice_model_is_fetched_on_first_use(ui, pc, ears, monkeypatch):  # noqa: F811
+    from drift import speech
+    asked = []
+    monkeypatch.setattr(speech, "installed", lambda: False)
+    monkeypatch.setattr(speech, "download", lambda progress: (asked.append(1), progress(0.42)))
+    listen(ui, pc)
+    assert ui.island.state == "type" and until(lambda: "42%" in ui.island.edit.placeholderText())
+    assert asked == [1] and ears == []
+
+
+def test_the_orb_keeps_moving_at_rest(ui, monkeypatch):
+    painted = []
+    orig = type(ui.island)._orb
+    monkeypatch.setattr(type(ui.island), "_orb", lambda s, p, c, *a, **k: (painted.append(c.x()), orig(s, p, c, *a, **k)))
+    until(lambda: not ui.island._tick.isActive(), 3)
+    painted.clear()
+    until(lambda: False, 0.6)
+    assert 3 <= len(painted) <= 12 and len(set(painted)) > 2

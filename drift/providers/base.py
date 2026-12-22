@@ -22,6 +22,7 @@ class Session(ABC):
     provider: str = ""
     model: str = ""
     cost: float = 0.0
+    on_partial = None        # callable(text so far), for providers that stream their reply
 
     @abstractmethod
     def ask(self, content: list[dict], timeout: float = 180.0, cancelled=None) -> str:

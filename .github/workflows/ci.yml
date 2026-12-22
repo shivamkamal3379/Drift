@@ -26,4 +26,4 @@ jobs:
       - name: Unit tests
         run: python -m pytest -q
       - name: Import every module
-        run: python -c "import drift.app, drift.island, drift.agent, drift.hooks, drift.providers.claude_cli, drift.providers.openai_compat, drift.providers.gemini, drift.providers.anthropic_api, drift.setup_wizard"
+        run: python -c "import drift.app, drift.island, drift.agent, drift.hooks, drift.providers.claude_cli, drift.providers.openai_compat, drift.providers.gemini, drift.providers.anthropic_api, drift.setup_wizard, drift.speech, onnxruntime"

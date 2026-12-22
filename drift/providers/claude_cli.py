@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import queue
 import shutil
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from .base import BrainError, Session
 
+log = logging.getLogger("drift.claude")
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -70,6 +72,7 @@ class ClaudeCliSession(Session):
         prompt_file.write_text(system, encoding="utf-8")
         args = [exe, "-p",
                 "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                "--include-partial-messages",
                 "--tools", "", "--strict-mcp-config", "--setting-sources", "",
                 "--no-session-persistence", "--disable-slash-commands",
                 "--system-prompt-file", str(prompt_file)]
@@ -84,6 +87,7 @@ class ClaudeCliSession(Session):
         self.cost = 0.0
         self._results: queue.Queue = queue.Queue()
         self._stderr: list[str] = []
+        self._partial = ""
         self.proc = subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=str(work_dir), env=env, creationflags=CREATE_NO_WINDOW,
@@ -101,9 +105,26 @@ class ClaudeCliSession(Session):
                 ev = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if ev.get("type") == "result":
+            kind = ev.get("type")
+            if kind == "result":
                 self._results.put(ev)
+            elif kind == "stream_event":
+                self._stream(ev.get("event") or {})
+            elif kind == "system" and ev.get("subtype") != "init":
+                log.info("claude: %s", {k: v for k, v in ev.items() if k in (
+                    "subtype", "attempt", "error", "error_status", "retry_delay_ms", "status")})
         self._results.put(None)
+
+    def _stream(self, event: dict) -> None:
+        if event.get("type") == "message_start":
+            self._partial = ""
+        piece = (event.get("delta") or {}).get("text")
+        if piece and self.on_partial:
+            self._partial += piece
+            try:
+                self.on_partial(self._partial)
+            except Exception:
+                log.exception("partial reply")
 
     def _read_err(self) -> None:
         for line in self.proc.stderr:
@@ -135,6 +156,8 @@ class ClaudeCliSession(Session):
             if ev is None:
                 raise self._died()
             self.cost = max(self.cost, float(ev.get("total_cost_usd") or 0))   # a running total
+            if (ev.get("duration_ms") or 0) > 6000:
+                log.info("slow reply: %s", {k: ev.get(k) for k in ("duration_ms", "duration_api_ms", "ttft_ms", "usage")})
             if ev.get("is_error"):
                 raise BrainError(f"Claude CLI error: {ev.get('result') or ev.get('subtype')}")
             return str(ev.get("result") or "")

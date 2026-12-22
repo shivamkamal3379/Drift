@@ -14,6 +14,8 @@ import json
 import logging
 import math
 import os
+import re
+import sys
 import threading
 import time
 
@@ -134,6 +136,10 @@ class Island(QWidget):
         self._tick.setTimerType(Qt.TimerType.PreciseTimer)
         self._tick.setInterval(16)
         self._tick.timeout.connect(self._on_tick)
+        self._breath = QTimer(self)       # at rest only the orb moves, slowly, so it costs next to nothing
+        self._breath.setInterval(90)
+        self._breath.timeout.connect(self._breathe)
+        self._breath.start()
         self._mouse = QTimer(self)
         self._mouse.setInterval(40)
         self._mouse.timeout.connect(self._poll_mouse)
@@ -145,6 +151,8 @@ class Island(QWidget):
         self._voice_timer.setInterval(200)
         self._voice_timer.timeout.connect(self._voice_tick)
         self._voice = {"on": False, "t": 0.0, "start": 0.0}
+        self._listener = None             # hears the user when the voice engine is our own
+        self._level = 0.0                 # how loud it is right now, 0..1
         self._voice_id = 0        # each time we listen; a late timer of an earlier one does nothing
         self._pending: tuple[str, bool] | None = None      # a result that came while the user was typing
         self._had_focus = False
@@ -168,6 +176,11 @@ class Island(QWidget):
         if not self._tick.isActive():
             self._tick.start()
 
+    def _breathe(self) -> None:
+        if self.state == "idle" and self.isVisible() and not self._tick.isActive():
+            r = self.rect_
+            self.update(QRectF(r.left(), r.top(), 40, r.height()).toAlignedRect())
+
     def _on_tick(self) -> None:
         self._refresh()
         now = time.monotonic()
@@ -185,7 +198,7 @@ class Island(QWidget):
         if state == "work":
             # the pill hugs its text, like a Live Activity
             text_w = QFontMetricsF(_font(11, QFont.Weight.Medium)).horizontalAdvance(self.text)
-            return max(290, min(680, text_w + 46 + 146)), 48
+            return max(280, min(680, text_w + 46 + 146)), 40
         if state in ("answer", "confirm", "toast"):
             fm = QFontMetricsF(_font(11.5))
             w = 600 if state != "toast" else 470
@@ -298,15 +311,64 @@ class Island(QWidget):
         if self.ui.brain:
             self.ui.brain.prewarm()
         if voice:
-            self._voice_id += 1
-            QTimer.singleShot(260, lambda n=self._voice_id: self._start_voice(n))
+            self._begin_voice()
 
-    def _start_voice(self, voice_id: int) -> None:
+    def _begin_voice(self, delay: int = 260) -> None:
+        self._voice_id += 1
+        if self.ui.cfg.voice_engine == "windows":
+            QTimer.singleShot(delay, lambda n=self._voice_id: self._start_windows_voice(n))
+            return
+        from . import speech
+        if not speech.installed():
+            self.type_by_hand()
+            self.edit.setPlaceholderText("Getting voice ready, one time only… type here meanwhile")
+            self.ui.get_voice()
+            return
+        self._level = 0.0
+        self._voice["on"] = True
+
+        def mine(fn, n=self._voice_id):       # callbacks of an earlier listener are ignored
+            return lambda *a: self.ui.post(lambda: fn(*a) if n == self._voice_id and self._voice["on"] else None)
+        languages = [c for c in re.split(r"[\s,]+", self.ui.cfg.voice_languages.lower()) if c]
+        self._listener = speech.Listener(self._heard_level, mine(self._heard), mine(self._heard_all),
+                                         mine(self._voice_failed), languages, self.ui.cfg.voice_pause).start()
+
+    def _heard_level(self, level: float) -> None:
+        self._level += (level - self._level) * (0.6 if level > self._level else 0.25)
+
+    def _heard(self, text: str) -> None:
+        self.edit.setText(text)
+
+    def _heard_all(self, text: str) -> None:
+        self._stop_voice()
+        if not text:
+            self.close_input()
+            return
+        self.edit.setText(text)
+        if self.ui.cfg.voice_autosend:
+            self._submit()
+        else:
+            self.type_by_hand()
+
+    def _voice_failed(self, message: str) -> None:
+        log.warning("voice: %s", message)
+        self.type_by_hand()
+        self.edit.setPlaceholderText(message if len(message) < 60 else message.split(". ")[0])
+        self.edit.setToolTip(message)
+
+    def _stop_voice(self) -> None:
+        self._voice["on"] = False
+        self._voice_timer.stop()
+        listener, self._listener = self._listener, None
+        if listener:
+            listener.cancel()
+
+    def _start_windows_voice(self, voice_id: int) -> None:
         from . import winput
         if self.state != "listen" or voice_id != self._voice_id:
             return                           # closed again meanwhile: Win+H would go to the user's app
         if winput.modifiers_down():          # Ctrl+Shift+Space still held would make it Ctrl+Shift+Win+H
-            QTimer.singleShot(50, lambda: self._start_voice(voice_id))
+            QTimer.singleShot(50, lambda: self._start_windows_voice(voice_id))
             return
         self.edit.setFocus()
         self._voice.update(on=True, t=time.monotonic(), start=time.monotonic())
@@ -323,8 +385,7 @@ class Island(QWidget):
         """The user reached for the keyboard while we listened: from now on only Enter sends."""
         if self.state != "listen":
             return
-        self._voice["on"] = False
-        self._voice_timer.stop()
+        self._stop_voice()
         self.state = "type"
         self.edit.setPlaceholderText(self._placeholder())
         self._wake()
@@ -341,7 +402,8 @@ class Island(QWidget):
             return
         text = self.edit.text().strip()
         now = time.monotonic()
-        if self.ui.cfg.voice_autosend and text and now - v["t"] >= self.ui.cfg.voice_pause_seconds:
+        # Windows writes the text with a delay of its own, so it needs more patience
+        if self.ui.cfg.voice_autosend and text and now - v["t"] >= self.ui.cfg.voice_pause + 1:
             v["on"] = False
             self._voice_timer.stop()
             self._submit()
@@ -351,7 +413,7 @@ class Island(QWidget):
             self.close_input()
 
     def close_input(self, refocus: bool = True) -> None:
-        self._voice["on"] = False
+        self._stop_voice()
         self.edit.clear()
         pending, self._pending = self._pending, None
         if self._busy():
@@ -385,12 +447,15 @@ class Island(QWidget):
             self.close_input(refocus=False)
 
     def _submit(self) -> None:
+        if self._listener:                   # Enter while talking: send what was said, once it is written down
+            self._listener.finish()
+            return
         task = self.edit.text().strip()
         if not self.ui.agent:
             return
         if not task:
             return
-        self._voice["on"] = False
+        self._stop_voice()
         self._pending = None
         self.edit.clear()
         steering = self._busy()
@@ -464,6 +529,8 @@ class Island(QWidget):
         self._set_solid(inside)
         if inside != self.hover:
             self.hover = inside
+            if inside and self.ui.cfg.voice_engine != "windows":
+                self.ui.warm_voice()         # the click comes a moment later
             if self.state == "idle":
                 self._morph()
             self._wake()
@@ -516,8 +583,9 @@ class Island(QWidget):
             if self.state == "type":
                 self.state = "listen"
                 self.edit.setPlaceholderText(self._placeholder())
-                self._voice_id += 1
-                self._start_voice(self._voice_id)
+                self._begin_voice(0)
+            elif self._listener and self.edit.text():
+                self._listener.finish()
             else:
                 self.close_input()
 
@@ -587,7 +655,11 @@ class Island(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         for i in range(5):
             phase = now * (7 + i * 1.3) + i * 1.7
-            amp = (0.35 + 0.65 * abs(math.sin(phase))) if active else 0.25
+            wobble = 0.35 + 0.65 * abs(math.sin(phase))
+            if self._listener:               # the bars follow the real voice
+                amp = 0.12 + min(1.0, self._level * 1.6) * wobble
+            else:
+                amp = wobble if active else 0.25
             h = 4 + 16 * amp
             x = c.x() - 12 + i * 6
             grad = QLinearGradient(QPointF(x, c.y() - h / 2), QPointF(x, c.y() + h / 2))
@@ -608,7 +680,8 @@ class Island(QWidget):
     def _paint_idle(self, p, r, now):
         if not self.hover and r.width() < 150:
             # at rest: just the orb and a quiet mic, small enough to sit between browser tabs
-            self._orb(p, QPointF(r.left() + 17, r.center().y()), 5.5, 0)
+            sway = QPointF(1.8 * math.sin(now * 0.9), 0.9 * math.sin(now * 1.7))
+            self._orb(p, QPointF(r.left() + 18, r.center().y()) + sway, 5.5, now, speed=0.8)
             mode = self.ui.cfg.mode
             if mode != "drive":
                 p.setFont(_font(8, QFont.Weight.DemiBold))
@@ -811,7 +884,7 @@ class Overlay(QWidget):
         self._anim.stop()
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
-        self._anim.setDuration(int(min(430, 130 + dist * 0.33)))
+        self._anim.setDuration(int(min(300, 110 + dist * 0.22)))
         self._anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.InOutCubic))
         self._anim.start()
 
@@ -1020,6 +1093,14 @@ class SettingsDialog(QDialog):
         self.autosend = QCheckBox("Run the task when I stop talking")
         self.autosend.setChecked(cfg.voice_autosend)
         form.addRow("", self.autosend)
+        self.engine = QComboBox()
+        self.engine.addItems(["On this PC, no window (Whisper)", "Windows voice typing (Win+H)"])
+        self.engine.setCurrentIndex(cfg.voice_engine == "windows")
+        form.addRow("Voice", self.engine)
+        self.languages = QLineEdit(cfg.voice_languages)
+        self.languages.setPlaceholderText("detect any language")
+        form.addRow("I speak", self.languages)
+        hint("Codes like en, hi. Naming your languages makes recognition more reliable.")
         self.confirm = QCheckBox("Ask before risky actions (send, delete, pay…)")
         self.confirm.setChecked(cfg.confirm_risky)
         form.addRow("", self.confirm)
@@ -1090,6 +1171,8 @@ class SettingsDialog(QDialog):
         cfg.claude_path = self.cli.text().strip()
         cfg.click_to_talk = self.click_talk.isChecked()
         cfg.voice_autosend = self.autosend.isChecked()
+        cfg.voice_engine = "windows" if self.engine.currentIndex() else "local"
+        cfg.voice_languages = self.languages.text().strip()
         cfg.confirm_risky = self.confirm.isChecked()
         cfg.instant_commands = self.instant.isChecked()
         cfg.max_steps = self.steps.value()
@@ -1161,9 +1244,51 @@ class UI:
         self._top_timer.setInterval(1500)
         self._top_timer.timeout.connect(self._keep_on_top)
         self._top_timer.start()
+        self._getting_voice = False
+        self._voice_rest = QTimer()
+        self._voice_rest.setInterval(60_000)
+        self._voice_rest.timeout.connect(self._rest_voice)
+        self._voice_rest.start()
         app.primaryScreenChanged.connect(self._watch_screen)
         self._screen = None
         self._watch_screen()
+
+    # ---------------------------------------------------------------- voice model
+    def warm_voice(self) -> None:
+        from . import speech
+        speech.preload()
+
+    def _rest_voice(self) -> None:
+        speech = sys.modules.get("drift.speech")
+        if speech:
+            speech.unload_if_idle()
+
+    def get_voice(self) -> None:
+        """Download the voice model once, in the background."""
+        if self._getting_voice:
+            return
+        self._getting_voice = True
+        from . import speech
+        shown = [-1]
+
+        def progress(part: float) -> None:
+            percent = int(part * 100)
+            if percent != shown[0]:
+                shown[0] = percent
+                self.post(lambda: self.island.state == "type" and self.island.edit.setPlaceholderText(
+                    f"Getting voice ready, one time only: {percent}%. Type here meanwhile"))
+
+        def run() -> None:
+            try:
+                speech.download(progress)
+                speech.preload()
+                text = "Voice is ready. Click me and just talk."
+            except Exception as e:
+                log.warning("voice download: %s", e)
+                text = str(e)
+            self._getting_voice = False
+            self.post(lambda: self.island.state in ("idle", "toast") and self.island.set_state("toast", text, hold=6))
+        threading.Thread(target=run, daemon=True, name="voice-download").start()
 
     def _watch_screen(self, *_):
         """Stay centered when the resolution, scaling or main monitor changes."""

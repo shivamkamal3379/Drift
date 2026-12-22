@@ -370,3 +370,39 @@ def test_real_scrolling_can_be_interrupted(monkeypatch):
     monkeypatch.setattr(winput, "move", lambda x, y: None)
     winput.scroll(0, 0, -20, should_stop=lambda: len(sent) >= 3)
     assert len(sent) == 3
+
+
+def test_a_page_that_is_still_loading_gets_time(pc, monkeypatch):
+    """An empty browser page is not worth asking the model about."""
+    pc.process, pc.still = "chrome.exe", True
+    began = time.monotonic()
+    page = Image.effect_noise((100, 100), 90)
+
+    def look():
+        t = time.monotonic() - began
+        return Image.new("L", (100, 100), 200) if t < 0.3 else Image.new("L", (100, 100), 255) if t < 1.2 else page
+    monkeypatch.setattr(screen, "glance", look)
+    a = Agent(Config(), FakeBrain(), FakeUI())
+    a._settle(loading=True, before=look())
+    assert 1.2 < time.monotonic() - began < 2.5
+
+
+def test_the_models_own_wait_ends_when_the_page_is_there(pc, monkeypatch):
+    began = time.monotonic()
+    page = Image.effect_noise((100, 100), 90)
+    monkeypatch.setattr(screen, "glance", lambda: page if time.monotonic() - began > 0.4 else Image.new("L", (100, 100)))
+    s = FakeSession([{"actions": [{"do": "wait", "seconds": 8}]}, {"done": True, "answer": "ok"}])
+    _, ui = run(s)
+    assert ui.ok and time.monotonic() - began < 3
+
+
+def test_what_it_is_doing_shows_before_the_reply_is_complete(pc):
+    class Streaming(FakeSession):
+        def ask(self, content, timeout=0, cancelled=None):
+            for part in ('{"sa', '{"say": "Opening \\"No', '{"say": "Opening \\"Notes\\"", "act'):
+                self.on_partial(part)
+            assert ("status", ('Opening "Notes"',)) in ui.log
+            return super().ask(content)
+    ui = FakeUI()
+    run(Streaming([{"say": "Opening \"Notes\"", "done": True, "answer": "ok"}]), ui=ui)
+    assert ui.ok

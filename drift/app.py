@@ -86,7 +86,8 @@ def run_gui(force_setup: bool = False) -> int:
 
     def on_user_key(vk):          # real key presses only; dictated text doesn't come this way
         agent.on_user_key(vk)
-        if ui.island.state == "listen" and vk != 0x20:      # Space may still be held from the shortcut
+        # Space may still be held from the shortcut, and Enter sends what was said
+        if ui.island.state == "listen" and vk not in (0x20, 0x0D):
             ui.post(ui.island.type_by_hand)
 
     watcher = InputWatcher(on_hotkey, on_esc_twice, on_user_key)
@@ -228,6 +229,26 @@ def run_headless(args) -> int:
     return 0 if getattr(ui, "done", ("", False))[1] else 1
 
 
+def get_voice() -> int:
+    from . import speech
+    if speech.installed():
+        print("The voice model is already here.")
+        return 0
+    shown = [-1]
+
+    def progress(part: float) -> None:
+        if int(part * 20) != shown[0]:
+            shown[0] = int(part * 20)
+            print(f"\r  Voice model: {int(part * 100)}%  ", end="", flush=True)
+    try:
+        speech.download(progress)
+    except speech.SpeechError as e:
+        print(f"\n  {e}")
+        return 1
+    print("\r  Voice model: ready  ")
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="drift", description="Drift: a voice and screen agent for Windows.")
     p.add_argument("--task", help="run one task from the terminal instead of starting the tray app")
@@ -239,8 +260,11 @@ def main(argv=None) -> int:
     p.add_argument("--model", help="override the model for this run")
     p.add_argument("--max-steps", type=int)
     p.add_argument("--setup", action="store_true", help="open the setup window (connect a model) on start")
+    p.add_argument("--get-voice", action="store_true", help="download the voice model (about 250 MB, once) and exit")
     p.add_argument("--version", action="version", version=f"drift {__version__}")
     args = p.parse_args(argv)
+    if args.get_voice:
+        return get_voice()
     if args.task:
         _dpi_aware()
         return run_headless(args)
