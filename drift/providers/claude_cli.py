@@ -6,6 +6,7 @@ so Claude remembers earlier steps.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import queue
@@ -13,11 +14,36 @@ import shutil
 import subprocess
 import threading
 import time
+from ctypes import wintypes
 from pathlib import Path
 
 from .base import BrainError, Session
 
 CREATE_NO_WINDOW = 0x08000000
+
+
+_job = None
+
+
+def _die_with_drift(proc: subprocess.Popen) -> None:
+    """Put the CLI in a job object that Windows closes with us, so a crash or a
+    force-quit of Drift never leaves a Claude process running in the background."""
+    global _job
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        k.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        k.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        if _job is None:
+            _job = k.CreateJobObjectW(None, None)
+            info = (ctypes.c_byte * (144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112))()
+            # JOBOBJECT_EXTENDED_LIMIT_INFORMATION.BasicLimitInformation.LimitFlags (offset 16)
+            ctypes.c_uint32.from_buffer(info, 16).value = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            k.SetInformationJobObject(_job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        k.AssignProcessToJobObject(_job, int(proc._handle))
+    except Exception:
+        pass    # only a safety net
 
 
 def find_claude(configured: str = "") -> str | None:
@@ -62,6 +88,7 @@ class ClaudeCliSession(Session):
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=str(work_dir), env=env, creationflags=CREATE_NO_WINDOW,
             text=True, encoding="utf-8", errors="replace", bufsize=1)
+        _die_with_drift(self.proc)
         threading.Thread(target=self._read_out, daemon=True, name="claude-out").start()
         threading.Thread(target=self._read_err, daemon=True, name="claude-err").start()
 
@@ -88,13 +115,13 @@ class ClaudeCliSession(Session):
 
     def ask(self, content, timeout=180.0, cancelled=None) -> str:
         if not self.alive():
-            raise BrainError(self._died_message())
+            raise self._died()
         msg = {"type": "user", "message": {"role": "user", "content": content}}
         try:
             self.proc.stdin.write(json.dumps(msg) + "\n")
             self.proc.stdin.flush()
-        except OSError:
-            raise BrainError(self._died_message()) from None
+        except (OSError, ValueError):
+            raise self._died() from None
         deadline = time.monotonic() + timeout
         while True:
             if cancelled and cancelled():
@@ -103,22 +130,23 @@ class ClaudeCliSession(Session):
                 ev = self._results.get(timeout=0.2)
             except queue.Empty:
                 if time.monotonic() > deadline:
-                    raise BrainError(f"Claude did not answer within {int(timeout)} s") from None
+                    raise BrainError(f"Claude did not answer within {int(timeout)} s", retryable=True) from None
                 continue
             if ev is None:
-                raise BrainError(self._died_message())
+                raise self._died()
             self.cost += float(ev.get("total_cost_usd") or 0)
             if ev.get("is_error"):
                 raise BrainError(f"Claude CLI error: {ev.get('result') or ev.get('subtype')}")
             return str(ev.get("result") or "")
 
-    def _died_message(self) -> str:
+    def _died(self) -> BrainError:
         time.sleep(0.2)
         tail = " | ".join(l for l in self._stderr[-5:] if l)
         hint = ""
         if any(w in tail.lower() for w in ("login", "auth", "credential")):
             hint = " Run `claude` once in a terminal to sign in."
-        return f"Claude CLI stopped (exit {self.proc.poll()}). {tail}{hint}".strip()
+        return BrainError(f"Claude CLI stopped (exit {self.proc.poll()}). {tail}{hint}".strip(),
+                          retryable=not hint)
 
     def kill(self) -> None:
         if self.proc.poll() is not None:

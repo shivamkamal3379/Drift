@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import quote_plus
 
-STOPWORDS = {"the", "my", "a", "an", "in", "on", "and", "from", "to", "latest", "last", "first",
-             "new", "this", "that", "with", "for", "of", "at", "about", "it", "file", "folder"}
+from . import apps
 
 KEY_PHRASES = {
     "new tab": "ctrl+t", "close tab": "ctrl+w", "next tab": "ctrl+tab",
@@ -18,16 +18,28 @@ KEY_PHRASES = {
     "page up": "pageup", "go to top": "ctrl+home", "go to bottom": "ctrl+end",
     "top": "ctrl+home", "bottom": "ctrl+end", "task view": "win+tab",
     "snip": "win+shift+s", "take a screenshot": "win+shift+s", "lock": "win+l",
-    "mute": "mute", "volume up": "volumeup", "volume down": "volumedown",
+    "mute": "mute", "unmute": "mute", "volume up": "volumeup", "volume down": "volumedown",
     "play": "playpause", "pause": "playpause", "next song": "nexttrack",
     "close window": "alt+f4",
 }
 RISKY_KEYS = {"alt+f4", "win+l"}
+REPEAT = {"volumeup": 5, "volumedown": 5}      # one press is only 2%
 
 _SCROLL = re.compile(r"^(?:please\s+)?scroll\s+(down|up|left|right)(?:\s+(a lot|a little|a bit|more|\d+))?$")
 _PRESS = re.compile(r"^(?:press|hit)\s+(.+)$")
 _TYPE = re.compile(r"^type\s+(.+)$", re.S)
 _OPEN = re.compile(r"^(?:open|launch|start)\s+(.+)$")
+_KHOLO = re.compile(r"^(.+?)\s+(?:kholo|khol\s*do|open\s+kar(?:o|\s*do))$")      # "youtube kholo"
+_SEARCH_ON = re.compile(r"^(?:please\s+)?(?:(?:open|go to)\s+(youtube|google|amazon|github|wikipedia|maps|google maps)"
+                        r"\s+and\s+)?(?:search|look)(?:\s+(?:for|up))?\s+(.+?)"
+                        r"(?:\s+(?:on|in)\s+(youtube|google|amazon|github|wikipedia|maps|google maps))?$", re.I)
+SEARCH_URLS = {
+    "youtube": "https://www.youtube.com/results?search_query=", "google": "https://www.google.com/search?q=",
+    "amazon": "https://www.amazon.com/s?k=", "github": "https://github.com/search?q=",
+    "wikipedia": "https://en.wikipedia.org/w/index.php?search=",
+    "maps": "https://www.google.com/maps/search/", "google maps": "https://www.google.com/maps/search/",
+}
+_MULTI_STEP = re.compile(r"\b(and|then|after that|aur|phir)\b|,", re.I)
 _URL = re.compile(r"^(https?://\S+|[\w-]+(\.[\w-]+)+(/\S*)?)$")
 
 _last_scroll: dict | None = None
@@ -44,7 +56,7 @@ def parse(text: str) -> list[dict] | None:
         return [dict(_last_scroll)]
     if t in KEY_PHRASES:
         keys = KEY_PHRASES[t]
-        return [{"do": "key", "keys": keys, "label": t, "risky": keys in RISKY_KEYS}]
+        return [{"do": "key", "keys": keys, "label": t, "risky": keys in RISKY_KEYS, "times": REPEAT.get(keys, 1)}]
     m = _SCROLL.match(t)
     if m:
         direction, amt = m.group(1), m.group(2)
@@ -64,13 +76,17 @@ def parse(text: str) -> list[dict] | None:
     m = _TYPE.match(raw.strip())
     if m and len(m.group(1)) < 500:
         return [{"do": "type", "text": m.group(1)}]
-    m = _OPEN.match(t)
+    m = _SEARCH_ON.match(raw.rstrip(".!").strip())
+    if m and (m.group(1) or m.group(3)) and not _MULTI_STEP.search(m.group(2)):
+        site = (m.group(3) or m.group(1)).lower()
+        return [{"do": "open", "target": SEARCH_URLS[site] + quote_plus(m.group(2)),
+                 "label": f"search {site.title() if site != 'youtube' else 'YouTube'} for {m.group(2)}"}]
+    m = _OPEN.match(t) or _KHOLO.match(t)
     if m:
         target = m.group(1).strip()
         if _URL.match(target):
             url = target if target.startswith("http") else "https://" + target
             return [{"do": "open", "target": url}]
-        words = target.split()
-        if 1 <= len(words) <= 2 and not (set(words) & STOPWORDS):
+        if not _MULTI_STEP.search(target) and apps.resolve(target):
             return [{"do": "open", "target": target}]
     return None

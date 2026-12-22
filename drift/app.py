@@ -23,15 +23,36 @@ def _dpi_aware() -> None:
             pass
 
 
+kernel32.CreateEventW.restype = ctypes.c_void_p
+kernel32.CreateEventW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_wchar_p)
+kernel32.SetEvent.argtypes = (ctypes.c_void_p,)
+kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+
+
 def _single_instance() -> bool:
     kernel32.CreateMutexW(None, False, "Local\\DriftDesktopAgent")
     return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
+def _open_event() -> int:
+    return kernel32.CreateEventW(None, False, False, "Local\\DriftOpenIsland")
+
+
+def _listen_for_second_launch(on_open) -> None:
+    """Starting Drift again (Start menu, desktop shortcut) opens the running island."""
+    event = _open_event()
+
+    def run():
+        while kernel32.WaitForSingleObject(event, 0xFFFFFFFF) == 0:
+            on_open()
+    threading.Thread(target=run, daemon=True, name="second-launch").start()
 
 
 def run_gui(force_setup: bool = False) -> int:
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
+    from . import apps
     from .agent import Agent
     from .brain import Brain
     from .config import Config, setup_logging
@@ -39,8 +60,8 @@ def run_gui(force_setup: bool = False) -> int:
 
     setup_logging()
     if not _single_instance():
-        ctypes.windll.user32.MessageBoxW(None, "Drift is already running (it's the island at the top "
-                                         "of your screen).", "Drift", 0x40)
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)    # let the running Drift take the focus
+        kernel32.SetEvent(_open_event())
         return 0
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
@@ -53,6 +74,8 @@ def run_gui(force_setup: bool = False) -> int:
     brain = Brain(cfg)
     agent = Agent(cfg, brain, ui)
     ui.agent, ui.brain = agent, brain
+    apps.load_async()
+    _listen_for_second_launch(lambda: ui.post(ui.island.open_input, False))
 
     def on_hotkey(name):
         ui.post(ui.toggle, name == "voice")
@@ -60,17 +83,13 @@ def run_gui(force_setup: bool = False) -> int:
     def on_esc_twice():
         if agent.busy:
             agent.request_stop("Stopped (Esc pressed twice).")
-            ui.cancel_confirm()
 
     watcher = InputWatcher(on_hotkey, on_esc_twice, agent.on_user_key)
-    watcher.start([("toggle", cfg.hotkey), ("voice", cfg.voice_hotkey)])
-    if "toggle" not in watcher.registered:
-        watcher.stop()
-        cfg.hotkey = "ctrl+alt+space"
-        watcher = InputWatcher(on_hotkey, on_esc_twice, agent.on_user_key)
-        watcher.start([("toggle", cfg.hotkey), ("voice", cfg.voice_hotkey)])
-
-    logging.info("hotkeys registered=%s failed=%s", watcher.registered, getattr(watcher, "failed", None))
+    # another app may already hold a shortcut, so each has a fallback
+    watcher.start([("toggle", [cfg.hotkey, "ctrl+alt+space"]),
+                   ("voice", [cfg.voice_hotkey, "ctrl+alt+shift+space"])])
+    ui.set_hotkey(watcher.registered.get("toggle", ""))
+    logging.info("hotkeys registered=%s failed=%s", watcher.registered, watcher.failed)
 
     def quit_app():
         agent.request_stop("Quitting.")
@@ -119,7 +138,8 @@ class ConsoleUI:
         print(f"[{time.monotonic() - self.t0:6.1f}s]", *a, flush=True)
 
     def status(self, text, working=True, step=None):
-        self._p(f"step {step}:" if step else "", text)
+        if text:
+            self._p(f"step {step}:" if step else "", text)
 
     def fly(self, x, y, label=""):
         self._p(f"-> ({x},{y}) {label}")
@@ -134,6 +154,12 @@ class ConsoleUI:
         self._p("[note]", text)
 
     def prepare_capture(self):
+        pass
+
+    def clear_marks(self):
+        pass
+
+    def cancel_confirm(self):
         pass
 
     def passthrough(self, on):
@@ -155,6 +181,7 @@ class ConsoleUI:
 
 
 def run_headless(args) -> int:
+    from . import apps
     from .agent import Agent
     from .brain import Brain
     from .config import Config, setup_logging
@@ -176,7 +203,8 @@ def run_headless(args) -> int:
     ui = ConsoleUI(args.yes)
     ui.ev = threading.Event()
     brain = Brain(cfg)
-    agent = Agent(cfg, brain, ui)
+    agent = Agent(cfg, brain, ui, interactive=False)
+    apps.load_async()
     watcher = InputWatcher(lambda n: None, lambda: agent.request_stop("Stopped (Esc pressed twice)."),
                            agent.on_user_key)
     watcher.start([])
@@ -191,6 +219,7 @@ def run_headless(args) -> int:
         agent.request_stop("Interrupted.")
         ui.ev.wait(10)
     watcher.stop()
+    brain.shutdown()
     return 0 if getattr(ui, "done", ("", False))[1] else 1
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import logging.handlers
 import os
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -33,10 +34,14 @@ class Config:
     voice_autosend: bool = True
     voice_pause_seconds: float = 1.8
     typing_delay_ms: int = 12
-    settle_seconds: float = 0.7
+    settle_max: float = 1.6             # longest wait for the screen to stop changing after a step
     claude_path: str = ""               # empty = find `claude` on PATH
     instant_commands: bool = True
+    hide_in_fullscreen: bool = True     # the island steps aside for videos, games and slides
     setup_done: bool = False            # the first-run setup window was completed
+
+    def __post_init__(self) -> None:
+        self._overrides: dict[str, tuple[str, str]] = {}   # attr -> (from env, from file)
 
     @classmethod
     def load(cls) -> "Config":
@@ -62,19 +67,27 @@ class Config:
         for env, attr in (("DRIFT_PROVIDER", "provider"), ("DRIFT_MODEL", "model"),
                           ("DRIFT_BASE_URL", "base_url")):
             if os.environ.get(env):
-                setattr(cfg, attr, os.environ[env].strip())
+                value = os.environ[env].strip()
+                cfg._overrides[attr] = (value, getattr(cfg, attr))
+                setattr(cfg, attr, value)
         return cfg
 
     def save(self) -> None:
         HOME.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        data = asdict(self)
+        for attr, (env_value, file_value) in self._overrides.items():
+            if data[attr] == env_value:      # still the override, so keep what the file had
+                data[attr] = file_value
+        tmp = CONFIG_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, CONFIG_FILE)
 
 
 def setup_logging() -> None:
     HOME.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        filename=LOG_FILE, level=logging.INFO, encoding="utf-8",
-        format="%(asctime)s %(levelname)s %(threadName)s: %(message)s")
+    handler = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=1, encoding="utf-8")
+    logging.basicConfig(level=logging.INFO, handlers=[handler],
+                        format="%(asctime)s %(levelname)s %(threadName)s: %(message)s")
 
 
 def append_history(entry: dict) -> None:

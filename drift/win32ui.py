@@ -6,17 +6,10 @@ from ctypes import wintypes
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-try:
-    dwmapi = ctypes.WinDLL("dwmapi")
-except OSError:
-    dwmapi = None
 
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x20
-WS_EX_TOOLWINDOW = 0x80
 WS_EX_LAYERED = 0x80000
-WS_EX_NOACTIVATE = 0x08000000
-WS_EX_APPWINDOW = 0x40000
 WDA_EXCLUDEFROMCAPTURE = 0x11
 HWND_TOPMOST = wintypes.HWND(-1)
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x1, 0x2, 0x10, 0x40
@@ -25,8 +18,6 @@ user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
-user32.GetParent.restype = wintypes.HWND
-user32.GetParent.argtypes = (wintypes.HWND,)
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
 user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
@@ -36,39 +27,53 @@ user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctyp
                                 ctypes.c_int, ctypes.c_int, wintypes.UINT)
 user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
 user32.IsWindow.argtypes = (wintypes.HWND,)
+user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 
 
-def hwnd_of(tk_window) -> int:
-    tk_window.update_idletasks()
-    return user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id()
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
 
 
-def make_overlay(hwnd: int) -> None:
-    """Click-through, never activated, no taskbar button."""
+user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
+
+GWL_STYLE = -16
+WS_CAPTION = 0x00C00000
+# the desktop, Start, search, Alt+Tab and Task View also cover the screen, but aren't "full screen apps"
+SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+                 "MultitaskingViewFrame", "ForegroundStaging", "TaskSwitcherWnd", "LockScreenBackstopFrame"}
+
+
+def is_fullscreen(hwnd: int) -> bool:
+    """A video, game, slideshow or F11 browser covering the whole main monitor."""
+    if not is_window(hwnd) or same_process(hwnd):
+        return False
+    rect, info = wintypes.RECT(), MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)) or \
+            not user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):
+        return False
+    m = info.rcMonitor
+    covers = rect.left <= m.left and rect.top <= m.top and rect.right >= m.right and rect.bottom >= m.bottom
+    if not covers or not info.dwFlags & 1 or user32.GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION == WS_CAPTION:
+        return False
+    name = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, name, 128)
+    return name.value not in SHELL_CLASSES
+
+
+def set_click_through(hwnd: int, on: bool) -> None:
     style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-    style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
-    style &= ~WS_EX_APPWINDOW
-    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
-
-
-def make_toolwindow(hwnd: int) -> None:
-    style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
+    new = (style | WS_EX_TRANSPARENT | WS_EX_LAYERED) if on else style & ~WS_EX_TRANSPARENT
+    if new != style:
+        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new)
 
 
 def exclude_from_capture(hwnd: int) -> bool:
     """Keep Drift's own windows out of the screenshots sent to the model (Windows 10 2004+)."""
     return bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
-
-
-def round_corners(hwnd: int) -> None:
-    if dwmapi is None:
-        return
-    pref = ctypes.c_int(2)  # DWMWCP_ROUND, Windows 11
-    try:
-        dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(pref), ctypes.sizeof(pref))
-    except Exception:
-        pass
 
 
 def keep_topmost(hwnd: int) -> None:

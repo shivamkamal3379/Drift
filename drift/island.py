@@ -3,10 +3,14 @@ the tray icon and the settings dialog.
 
 All Qt objects live on the GUI thread. Other threads (agent, hotkeys) use
 `UI.post()` / `UI.call()`. The agent-facing methods (status, fly, ripple, mark,
-note, confirm, finish, prepare_capture, passthrough) are thread-safe.
+note, confirm, finish, prepare_capture, passthrough...) are thread-safe.
+
+Nothing repaints while nothing moves: both windows run their 60 fps timer only
+during animations, and only redraw the area that changed.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -17,12 +21,12 @@ from PySide6.QtCore import (QEasingCurve, QObject, QPointF, QRectF, Qt, QTimer, 
                             Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QConicalGradient, QCursor, QFont,
                            QFontMetricsF, QGuiApplication, QIcon, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QPixmap, QRadialGradient)
+                           QPainterPath, QPen, QPixmap, QRadialGradient, QRegion)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMenu, QPushButton, QSpinBox, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-from . import win32ui
+from . import startup, win32ui
 from .config import MODE_LABELS, MODES, Config
 from .screen import primary_monitor
 
@@ -48,6 +52,21 @@ def _font(size: float, weight=QFont.Weight.Normal, display=False) -> QFont:
     return f
 
 
+def _fit_text(text: str, fm: QFontMetricsF, width: float, max_lines: int) -> tuple[str, float]:
+    """Shorten text so it wraps into at most max_lines. Returns (text, height)."""
+    def height(t):
+        return fm.boundingRect(QRectF(0, 0, width, 1e6), Qt.TextFlag.TextWordWrap, t).height()
+    limit = fm.lineSpacing() * max_lines + 2
+    if height(text) <= limit:
+        return text, height(text)
+    lo, hi = 0, len(text)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if height(text[:mid] + "…") <= limit else (lo, mid)
+    short = text[:lo].rstrip(" .,;:\n") + "…"
+    return short, height(short)
+
+
 def _rounded(rect: QRectF, r: float) -> QPainterPath:
     p = QPainterPath()
     p.addRoundedRect(rect, r, r)
@@ -65,8 +84,9 @@ class _Bridge(QObject):
 class Island(QWidget):
     """The black pill at the top of the screen. It morphs between states."""
 
-    W, H = 700, 300           # fixed window; the island is painted inside it
-    TOP = 8
+    W, H = 720, 520           # fixed window; the island is painted inside it
+    TOP = 6
+    MAX_LINES = 14            # longer answers are shortened; Copy always gives the full text
 
     def __init__(self, ui: "UI"):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
@@ -83,7 +103,17 @@ class Island(QWidget):
         self.step = 0
         self.t0 = time.monotonic()
         self.content = 1.0
+        self.hwnd = 0
+        self.acting = False       # the agent is clicking: let everything fall through
+        self.solid = True         # the window takes clicks right now (the cursor is on the pill)
+        self._style_lock = threading.Lock()
+        self._old_text, self._text_t = "", 0.0
+        self._shown = ""          # self.text shortened to fit
+        self._copied = 0.0
+        self._recall: list[str] = []
+        self._recall_i = 0
         self.rect_ = self._target_rect()
+        self._last_rect = QRectF(self.rect_)
         self.hits: dict[str, QRectF] = {}
 
         self.edit = QLineEdit(self)
@@ -100,14 +130,18 @@ class Island(QWidget):
         self._anim.valueChanged.connect(self._on_anim)
         self._fade = QVariantAnimation(self)
         self._fade.setDuration(180)
-        self._fade.valueChanged.connect(lambda v: (setattr(self, "content", float(v)), self.update()))
+        self._fade.valueChanged.connect(lambda v: (setattr(self, "content", float(v)), self._refresh()))
         self._tick = QTimer(self)
+        self._tick.setTimerType(Qt.TimerType.PreciseTimer)
         self._tick.setInterval(16)
-        self._tick.timeout.connect(self.update)
-        self._tick.start()
+        self._tick.timeout.connect(self._on_tick)
+        self._mouse = QTimer(self)
+        self._mouse.setInterval(40)
+        self._mouse.timeout.connect(self._poll_mouse)
+        self._mouse.start()
         self._collapse_timer = QTimer(self)
         self._collapse_timer.setSingleShot(True)
-        self._collapse_timer.timeout.connect(lambda: self.set_state("idle"))
+        self._collapse_timer.timeout.connect(self._collapse)
         self._voice_timer = QTimer(self)
         self._voice_timer.setInterval(200)
         self._voice_timer.timeout.connect(self._voice_tick)
@@ -121,27 +155,48 @@ class Island(QWidget):
         geo = QGuiApplication.primaryScreen().geometry()
         self.setGeometry(int(geo.x() + (geo.width() - self.W) / 2), geo.y(), self.W, self.H)
 
+    # ---------------------------------------------------------------- redraw only what moves
+    def _refresh(self) -> None:
+        area = self.rect_.united(self._last_rect).adjusted(-14, -14, 14, 18)
+        self._last_rect = QRectF(self.rect_)
+        self.update(area.toAlignedRect())
+
+    def _wake(self) -> None:
+        self._refresh()
+        if not self._tick.isActive():
+            self._tick.start()
+
+    def _on_tick(self) -> None:
+        self._refresh()
+        now = time.monotonic()
+        moving = (self.state in ("listen", "type", "work", "toast") or self.hover or now - self.t0 < 1.0
+                  or self._anim.state() == QVariantAnimation.State.Running
+                  or self._fade.state() == QVariantAnimation.State.Running or now - self._copied < 1.6)
+        if not moving:
+            self._tick.stop()
+
     def _size_for(self, state: str) -> tuple[float, float]:
         if state == "idle":
-            return (236, 40) if self.hover else (196, 36)
+            return (212, 38) if self.hover else (96, 28)
         if state in ("listen", "type"):
-            return 580, 58
+            return 600, 58
         if state == "work":
-            return 500, 48
+            # the pill hugs its text, like a Live Activity
+            text_w = QFontMetricsF(_font(11, QFont.Weight.Medium)).horizontalAdvance(self.text)
+            return max(290, min(680, text_w + 46 + 146)), 48
         if state in ("answer", "confirm", "toast"):
             fm = QFontMetricsF(_font(11.5))
-            w = 580
-            text_w = w - 76
-            br = fm.boundingRect(QRectF(0, 0, text_w, 2000), Qt.TextFlag.TextWordWrap, self.text)
-            h = min(br.height(), fm.lineSpacing() * 7) + (96 if state == "confirm" else 62)
-            return w, max(h, 72)
-        return 196, 36
+            w = 600 if state != "toast" else 470
+            self._shown, h = _fit_text(self.text, fm, w - 80, self.MAX_LINES)
+            return w, max(h + {"confirm": 82, "answer": 74, "toast": 50}[state], 72)
+        return 96, 28
 
     def _target_rect(self, state: str | None = None) -> QRectF:
         w, h = self._size_for(state or self.state)
         return QRectF((self.W - w) / 2, self.TOP, w, h)
 
-    def _morph(self) -> None:
+    def _morph(self, fade: bool = True) -> None:
+        self._wake()
         target = self._target_rect()
         grow = target.width() * target.height() >= self.rect_.width() * self.rect_.height()
         self._anim.stop()
@@ -150,10 +205,13 @@ class Island(QWidget):
         self._anim.setDuration(520 if grow else 380)
         curve = QEasingCurve(QEasingCurve.Type.OutBack if grow else QEasingCurve.Type.OutCubic)
         if grow:
-            curve.setOvershoot(1.25)
+            curve.setOvershoot(1.15)
         self._anim.setEasingCurve(curve)
-        self.content = 0.0
         self._anim.start()
+        if not fade:
+            return
+        self._fade.stop()
+        self.content = 0.0
         QTimer.singleShot(int(self._anim.duration() * 0.45), self._fade_in)
 
     def _fade_in(self) -> None:
@@ -165,12 +223,18 @@ class Island(QWidget):
     def _on_anim(self, v) -> None:
         self.rect_ = QRectF(v)
         self._layout_edit()
-        self.update()
+        self._refresh()
 
     def _layout_edit(self) -> None:
         if self.state in ("listen", "type"):
             r = self.rect_
             self.edit.setGeometry(int(r.left() + 52), int(r.center().y() - 16), int(max(40, r.width() - 52 - 150)), 32)
+
+    def _collapse(self) -> None:
+        if self.hover:                       # someone is reading: wait until they move away
+            self._collapse_timer.start(1500)
+        else:
+            self.set_state("idle")
 
     # ---------------------------------------------------------------- states
     def set_state(self, state: str, text: str = "", sub: str = "", icon: str = "", hold: float = 0) -> None:
@@ -179,11 +243,13 @@ class Island(QWidget):
         prev = self.state
         self.state, self.text, self.sub, self.icon = state, text, sub, icon
         self.t0 = time.monotonic()
+        self._old_text = ""
         self._collapse_timer.stop()
+        if state != "idle" and not self.isVisible():
+            self.show()                      # hidden while something was full screen
         if state in ("listen", "type"):
             self.edit.show()
-            self.edit.setPlaceholderText("Listening… just speak" if state == "listen"
-                                         else "Tell Drift what to do, then Enter")
+            self.edit.setPlaceholderText(self._placeholder())
             self._layout_edit()
         else:
             self.edit.hide()
@@ -191,21 +257,40 @@ class Island(QWidget):
             self._collapse_timer.start(int(hold * 1000))
         if prev != state or state in ("answer", "confirm", "toast"):
             self._morph()
-        self.update()
+        self._wake()
+
+    def set_text(self, text: str) -> None:
+        """Change the working text in place: the old line slides out, the pill resizes to fit."""
+        if text == self.text:
+            return
+        self._old_text, self._text_t, self.text = self.text, time.monotonic(), text
+        if abs(self._target_rect().width() - self.rect_.width()) > 16:
+            self._morph(fade=False)
+        self._wake()
+
+    def _busy(self) -> bool:
+        return bool(self.ui.agent and self.ui.agent.busy)
+
+    def _placeholder(self) -> str:
+        if self.state == "listen":
+            return "Listening… add to the task" if self._busy() else "Listening… just speak"
+        return "Paused. Add an instruction, or Esc to continue" if self._busy() else "Tell Drift what to do, then Enter"
 
     # ---------------------------------------------------------------- input
     def open_input(self, voice: bool) -> None:
-        if self.ui.agent and self.ui.agent.busy:
+        if self.state in ("confirm", "listen", "type"):
             return
-        if self.state == "confirm":
-            return
+        if self._busy():
+            self.ui.agent.pause()            # hold still while the user talks
         fg = win32ui.foreground()
         if fg and not win32ui.same_process(fg):
             self.ui.prev_fg = fg
         self.set_state("listen" if voice else "type")
         self.edit.clear()
+        self._recall = self.ui.recent_tasks()
+        self._recall_i = len(self._recall)
         self.activateWindow()
-        win32ui.force_foreground(int(self.winId()))
+        win32ui.force_foreground(self.hwnd)
         self.edit.setFocus()
         if self.ui.brain:
             self.ui.brain.prewarm()
@@ -247,19 +332,30 @@ class Island(QWidget):
     def close_input(self) -> None:
         self._voice["on"] = False
         self.edit.clear()
-        self.set_state("idle")
+        if self._busy():
+            self.set_state("work", self.ui.last_status or "Continuing…")
+        else:
+            self.set_state("idle")
         if self.ui.prev_fg:
             win32ui.force_foreground(self.ui.prev_fg)
+        if self.ui.agent:
+            self.ui.agent.resume()
 
     def _submit(self) -> None:
         task = self.edit.text().strip()
-        if not task or not self.ui.agent or self.ui.agent.busy:
+        if not self.ui.agent:
+            return
+        if not task:
             return
         self._voice["on"] = False
         self.edit.clear()
-        self.set_state("work", "Starting…")
+        steering = self._busy()
+        self.set_state("work", "Got it…" if steering else "Starting…")
         if self.ui.prev_fg:
             win32ui.force_foreground(self.ui.prev_fg)
+        if steering:
+            self.ui.agent.resume(task)
+            return
         mode = self.ui.cfg.mode
         QTimer.singleShot(150, lambda: self.ui.agent.start(task, mode))
 
@@ -271,12 +367,19 @@ class Island(QWidget):
             if ev.key() == Qt.Key.Key_Tab:
                 self.ui.cycle_mode()
                 return True
+            if ev.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and self._recall:
+                step = -1 if ev.key() == Qt.Key.Key_Up else 1
+                self._recall_i = max(0, min(len(self._recall), self._recall_i + step))
+                self.edit.setText(self._recall[self._recall_i] if self._recall_i < len(self._recall) else "")
+                return True
         return super().eventFilter(obj, ev)
 
     def keyPressEvent(self, ev):
         if self.state == "confirm":
             if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self._finish_confirm(True)
+                # an Enter already on its way to another window must not count as "Allow"
+                if time.monotonic() - self.t0 > 0.7 and not ev.isAutoRepeat():
+                    self._finish_confirm(True)
             elif ev.key() == Qt.Key.Key_Escape:
                 self._finish_confirm(False)
         elif ev.key() == Qt.Key.Key_Escape and self.state in ("answer", "toast"):
@@ -288,7 +391,7 @@ class Island(QWidget):
         self._confirm_fg = win32ui.foreground()
         self.set_state("confirm", question, icon="!")
         self.activateWindow()
-        win32ui.force_foreground(int(self.winId()))
+        win32ui.force_foreground(self.hwnd)
         self.setFocus()
 
     def _finish_confirm(self, ok: bool) -> None:
@@ -307,20 +410,34 @@ class Island(QWidget):
     def _inside(self, pos: QPointF) -> bool:
         return self.rect_.adjusted(-2, -2, 2, 2).contains(pos)
 
-    def mouseMoveEvent(self, ev):
-        inside = self._inside(ev.position())
+    def _poll_mouse(self) -> None:
+        """Follow the cursor ourselves: outside the visible pill the window is click-through,
+        so its soft shadow never swallows a click meant for a browser tab underneath."""
+        if not self.isVisible():
+            return
+        pos = QPointF(self.mapFromGlobal(QCursor.pos()))
+        inside = self._inside(pos)
+        self._set_solid(inside)
         if inside != self.hover:
             self.hover = inside
             if self.state == "idle":
                 self._morph()
-        self.setCursor(Qt.CursorShape.PointingHandCursor if inside and self.state != "type"
-                       else Qt.CursorShape.ArrowCursor)
+            self._wake()
+        if inside:
+            typing = self.edit.isVisible() and self.edit.geometry().contains(pos.toPoint())
+            self.setCursor(Qt.CursorShape.IBeamCursor if typing else Qt.CursorShape.PointingHandCursor)
 
-    def leaveEvent(self, ev):
-        if self.hover:
-            self.hover = False
-            if self.state == "idle":
-                self._morph()
+    def _set_solid(self, solid: bool) -> None:
+        with self._style_lock:
+            self.solid = solid
+            if self.hwnd:
+                win32ui.set_click_through(self.hwnd, self.acting or not solid)
+
+    def set_acting(self, on: bool) -> None:
+        with self._style_lock:
+            self.acting = on
+            if self.hwnd:
+                win32ui.set_click_through(self.hwnd, on or not self.solid)
 
     def mousePressEvent(self, ev):
         pos = ev.position()
@@ -335,7 +452,7 @@ class Island(QWidget):
                 return self._hit(name)
         if self.state == "idle":
             self.open_input(voice=self.ui.cfg.click_to_talk)
-        elif self.state in ("answer", "toast"):
+        elif self.state in ("answer", "toast", "work"):
             self.open_input(voice=self.ui.cfg.click_to_talk)
 
     def _hit(self, name: str) -> None:
@@ -345,12 +462,18 @@ class Island(QWidget):
             self._finish_confirm(True)
         elif name == "deny":
             self._finish_confirm(False)
+        elif name == "copy":
+            QApplication.clipboard().setText(self.text)
+            self._copied = time.monotonic()
+            self._wake()
+        elif name == "close":
+            self.set_state("idle")
         elif name == "mode":
             self.ui.cycle_mode()
         elif name == "mic":
             if self.state == "type":
                 self.state = "listen"
-                self.edit.setPlaceholderText("Listening… just speak")
+                self.edit.setPlaceholderText(self._placeholder())
                 self._start_voice()
             else:
                 self.close_input()
@@ -440,19 +563,24 @@ class Island(QWidget):
         self.hits[name] = rect
 
     def _paint_idle(self, p, r, now):
+        if not self.hover and r.width() < 150:
+            # at rest: just the orb and a quiet mic, small enough to sit between browser tabs
+            self._orb(p, QPointF(r.left() + 17, r.center().y()), 5.5, 0)
+            mode = self.ui.cfg.mode
+            if mode != "drive":
+                p.setFont(_font(8, QFont.Weight.DemiBold))
+                p.setPen(MUTED)
+                p.drawText(r.adjusted(28, 0, -6, 0), Qt.AlignmentFlag.AlignCenter, MODE_LABELS[mode])
+            else:
+                self._mic(p, QPointF(r.right() - 17, r.center().y() - 0.5), MUTED, 0.72)
+            return
         self._orb(p, QPointF(r.left() + 22, r.center().y()), 7, now)
         p.setFont(_font(10.5, QFont.Weight.DemiBold, display=True))
         p.setPen(WHITE)
-        label = "Click to talk" if self.hover else "Drift"
+        label = "Click to talk" if self.ui.cfg.click_to_talk else "Click to type"
         p.drawText(QRectF(r.left() + 38, r.top(), r.width() - 76, r.height()),
                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
-        mode = self.ui.cfg.mode
-        if not self.hover and mode != "drive":
-            p.setFont(_font(8.5))
-            p.setPen(MUTED)
-            p.drawText(QRectF(r.left() + 80, r.top(), r.width() - 118, r.height()),
-                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, MODE_LABELS[mode])
-        self._mic(p, QPointF(r.right() - 22, r.center().y()), WHITE if self.hover else MUTED, 0.9)
+        self._mic(p, QPointF(r.right() - 22, r.center().y()), WHITE, 0.9)
 
     def _paint_listen(self, p, r, now):
         c = QPointF(r.left() + 28, r.center().y())
@@ -491,11 +619,9 @@ class Island(QWidget):
             step_w = QFontMetricsF(p.font()).horizontalAdvance(st) + 12
             p.drawText(QRectF(stop.left() - step_w - 4, r.top(), step_w, r.height()),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, st)
-        p.setFont(_font(11, QFont.Weight.Medium))
-        p.setPen(WHITE)
-        text_r = QRectF(r.left() + 46, r.top(), r.width() - 46 - 50 - step_w, r.height())
-        txt = QFontMetricsF(p.font()).elidedText(self.text, Qt.TextElideMode.ElideRight, text_r.width())
-        p.drawText(text_r, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, txt)
+        mic_c = QPointF(stop.left() - 20 - step_w, r.center().y())
+        self._mic(p, mic_c, WHITE if self.hover else FAINT, 0.8)
+        self._shimmer_text(p, QRectF(r.left() + 46, r.top(), mic_c.x() - 16 - r.left() - 46, r.height()), now)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(255, 95, 87, 60))
         p.drawEllipse(stop)
@@ -503,12 +629,38 @@ class Island(QWidget):
         p.drawRoundedRect(QRectF(stop.center().x() - 4.5, stop.center().y() - 4.5, 9, 9), 2, 2)
         self.hits["stop"] = stop
 
+    def _shimmer_text(self, p, box: QRectF, now: float) -> None:
+        """The status line, with a soft light passing over it; a new line slides up into place."""
+        p.setFont(_font(11, QFont.Weight.Medium))
+        fm = QFontMetricsF(p.font())
+        flags = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        k = min(1.0, (now - self._text_t) / 0.24) if self._old_text else 1.0
+        k = 1 - (1 - k) ** 3
+        base = p.opacity()
+        if k < 1:
+            p.setOpacity(base * (1 - k))
+            p.setPen(WHITE)
+            p.drawText(box.translated(0, -12 * k), flags,
+                       fm.elidedText(self._old_text, Qt.TextElideMode.ElideRight, box.width()))
+        p.setOpacity(base * k)
+        x = box.left() - 120 + ((now * 0.55) % 1.0) * (box.width() + 240)
+        g = QLinearGradient(QPointF(x - 90, 0), QPointF(x + 90, 0))
+        g.setColorAt(0, QColor(255, 255, 255, 175))
+        g.setColorAt(0.5, WHITE)
+        g.setColorAt(1, QColor(255, 255, 255, 175))
+        p.setPen(QPen(g, 1))
+        p.drawText(box.translated(0, 12 * (1 - k)), flags,
+                   fm.elidedText(self.text, Qt.TextElideMode.ElideRight, box.width()))
+        p.setOpacity(base)
+
     def _badge(self, p, c: QPointF, color: QColor, glyph: str) -> None:
+        pop = QEasingCurve(QEasingCurve.Type.OutBack).valueForProgress(
+            min(1.0, max(0.0, (time.monotonic() - self.t0 - 0.2) / 0.35)))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(color.red(), color.green(), color.blue(), 50))
-        p.drawEllipse(c, 15, 15)
+        p.drawEllipse(c, 15 * pop, 15 * pop)
         p.setBrush(color)
-        p.drawEllipse(c, 10, 10)
+        p.drawEllipse(c, 10 * pop, 10 * pop)
         p.setPen(QColor(0, 0, 0))
         p.setFont(_font(9.5, QFont.Weight.Bold))
         p.drawText(QRectF(c.x() - 10, c.y() - 10, 20, 20), Qt.AlignmentFlag.AlignCenter, glyph)
@@ -517,9 +669,9 @@ class Island(QWidget):
         self._badge(p, QPointF(r.left() + 32, r.top() + 32), color, glyph)
         p.setFont(_font(11.5))
         p.setPen(WHITE)
-        text_r = QRectF(r.left() + 58, r.top() + 18, r.width() - 76, r.height() - 46)
+        text_r = QRectF(r.left() + 58, r.top() + 20, r.width() - 80, r.height() - 40)
         p.drawText(text_r, Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
-                   self.text)
+                   self._shown)
         if footer:
             p.setFont(_font(8.5))
             p.setPen(FAINT)
@@ -528,15 +680,18 @@ class Island(QWidget):
 
     def _paint_answer(self, p, r, now):
         ok = self.icon != "✕"
-        self._paint_message(p, r, now, GREEN if ok else RED, "✓" if ok else "✕",
-                            "Click to ask again  ·  right-click for more")
+        self._paint_message(p, r, now, GREEN if ok else RED, "✓" if ok else "✕", "Click to ask a follow-up")
+        copied = now - self._copied < 1.5
+        by = r.bottom() - 36
+        self._chip(p, QRectF(r.right() - 90, by, 74, 24), "Copied ✓" if copied else "Copy", "copy")
+        self._chip(p, QRectF(r.right() - 124, by, 26, 24), "✕", "close", fg=MUTED)
 
     def _paint_toast(self, p, r, now):
         self._orb(p, QPointF(r.left() + 32, r.top() + 32), 9, now)
         p.setFont(_font(11.5))
         p.setPen(WHITE)
-        p.drawText(QRectF(r.left() + 58, r.top() + 18, r.width() - 76, r.height() - 46),
-                   Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, self.text)
+        p.drawText(QRectF(r.left() + 58, r.top() + 16, r.width() - 80, r.height() - 30),
+                   Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, self._shown)
         p.setFont(_font(8.5))
         p.setPen(FAINT)
         p.drawText(QRectF(r.left() + 58, r.bottom() - 26, r.width() - 76, 18),
@@ -544,7 +699,7 @@ class Island(QWidget):
 
     def _paint_confirm(self, p, r, now):
         self._paint_message(p, r, now, AMBER, "!", "")
-        by = r.bottom() - 44
+        by = r.bottom() - 42
         allow = QRectF(r.right() - 116, by, 98, 30)
         deny = QRectF(r.right() - 224, by, 98, 30)
         self._chip(p, deny, "Deny  Esc", "deny")
@@ -563,23 +718,36 @@ class Overlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        screen = QGuiApplication.primaryScreen()
-        self.setGeometry(screen.geometry())
-        self.dpr = screen.devicePixelRatio()
-        self.mon = primary_monitor()
+        self.place()
         self.comp: QPointF | None = None
         self.comp_label = ""
         self.comp_alpha = 0.0
         self.ripples: list[tuple[QPointF, float]] = []
         self.marks: list[tuple[QPointF, str]] = []
+        self._dirty = QRegion()
+        self._path = (QPointF(), QPointF(), QPointF())
         self._anim = QVariantAnimation(self)
         self._anim.valueChanged.connect(self._moved)
         self._done = None
         self._anim.finished.connect(self._landed)
         self._timer = QTimer(self)
         self._timer.setInterval(16)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
+
+    def place(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        self.setGeometry(screen.geometry())
+        self.dpr = screen.devicePixelRatio()
+        self.mon = primary_monitor()
+
+    def _wake(self) -> None:
+        """The overlay only exists on screen while it has something to show."""
+        if not self.isVisible():
+            self.show()
+            win32ui.keep_topmost(int(self.winId()))
+        if not self._timer.isActive():
+            self._timer.start()
 
     def local(self, x: float, y: float) -> QPointF:
         return QPointF((x - self.mon["left"]) / self.dpr, (y - self.mon["top"]) / self.dpr)
@@ -591,16 +759,24 @@ class Overlay(QWidget):
         self.comp_alpha = 1.0
         self._done = done
         self._pending_label = label
-        dist = math.hypot(target.x() - start.x(), target.y() - start.y())
+        dx, dy = target.x() - start.x(), target.y() - start.y()
+        dist = math.hypot(dx, dy)
+        bend = min(60.0, dist * 0.14) * (1 if dx >= 0 else -1)     # a gentle arc, the way a hand moves
+        mid = QPointF(start.x() + dx / 2 + dy / max(dist, 1) * bend, start.y() + dy / 2 - dx / max(dist, 1) * bend)
+        self._path = (QPointF(start), mid, target)
+        self._wake()
         self._anim.stop()
-        self._anim.setStartValue(start)
-        self._anim.setEndValue(target)
-        self._anim.setDuration(int(min(560, 170 + dist * 0.45)))
-        self._anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.OutCubic))
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setDuration(int(min(430, 130 + dist * 0.33)))
+        self._anim.setEasingCurve(QEasingCurve(QEasingCurve.Type.InOutCubic))
         self._anim.start()
 
     def _moved(self, v) -> None:
-        self.comp = QPointF(v)
+        a, b, c = self._path
+        t, u = float(v), 1 - float(v)
+        self.comp = QPointF(u * u * a.x() + 2 * u * t * b.x() + t * t * c.x(),
+                            u * u * a.y() + 2 * u * t * b.y() + t * t * c.y())
 
     def _landed(self) -> None:
         self.comp_label = self._pending_label
@@ -610,9 +786,11 @@ class Overlay(QWidget):
 
     def ripple(self, x, y) -> None:
         self.ripples.append((self.local(x, y), time.monotonic()))
+        self._wake()
 
     def mark(self, x, y, label) -> None:
         self.marks.append((self.local(x, y), label))
+        self._wake()
 
     def clear(self, marks: bool = True) -> None:
         self.comp = None
@@ -627,8 +805,18 @@ class Overlay(QWidget):
     def _tick(self) -> None:
         now = time.monotonic()
         self.ripples = [(c, t) for c, t in self.ripples if now - t < 0.5]
-        if self.comp or self.ripples or self.marks or self.isVisible():
-            self.update()
+        area = QRegion()
+        for c, _ in self.ripples:
+            area += QRectF(c.x() - 40, c.y() - 40, 80, 80).toAlignedRect()
+        for c, _ in self.marks:
+            area += QRectF(c.x() - 34, c.y() - 34, 64, 64).toAlignedRect()
+        if self.comp is not None:
+            area += QRectF(self.comp.x() - 380, self.comp.y() - 60, 780, 130).toAlignedRect()
+        self.update(area.united(self._dirty))
+        self._dirty = area
+        if area.isEmpty():
+            self._timer.stop()
+            self.hide()
 
     def paintEvent(self, ev):
         p = QPainter(self)
@@ -644,7 +832,7 @@ class Overlay(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             rr = 6 + 30 * (1 - (1 - k) ** 3)
             p.drawEllipse(c, rr, rr)
-        if self.comp:
+        if self.comp is not None:
             self._paint_companion(p, self.comp, now)
 
     def _paint_companion(self, p: QPainter, c: QPointF, now: float) -> None:
@@ -799,6 +987,12 @@ class SettingsDialog(QDialog):
         self.steps.setRange(1, 100)
         self.steps.setValue(cfg.max_steps)
         form.addRow("Max steps", self.steps)
+        self.fullscreen = QCheckBox("Hide the island while something is full screen (videos, games, slides)")
+        self.fullscreen.setChecked(cfg.hide_in_fullscreen)
+        form.addRow("", self.fullscreen)
+        self.autostart = QCheckBox("Start Drift when Windows starts")
+        self.autostart.setChecked(startup.is_enabled())
+        form.addRow("", self.autostart)
         self.hotkey = QLineEdit(cfg.hotkey)
         form.addRow("Hotkey", self.hotkey)
         hint("Takes effect after restarting Drift.")
@@ -840,7 +1034,7 @@ class SettingsDialog(QDialog):
         else:
             saved = "A key is saved. " if self._get_key(p) else ""
             src = f"{env} or " if env else ""
-            self.key_hint.setText(f"{saved}Read from {src}Windows Credential Manager, never a file.")
+            self.key_hint.setText(f"{saved}Read from {src}Windows Credential Manager, where keys typed here are kept.")
 
     def save(self) -> bool:
         from .providers import set_key
@@ -856,6 +1050,9 @@ class SettingsDialog(QDialog):
         cfg.confirm_risky = self.confirm.isChecked()
         cfg.instant_commands = self.instant.isChecked()
         cfg.max_steps = self.steps.value()
+        cfg.hide_in_fullscreen = self.fullscreen.isChecked()
+        if self.autostart.isChecked() != startup.is_enabled():
+            startup.set_enabled(self.autostart.isChecked())
         cfg.hotkey = self.hotkey.text().strip() or "ctrl+space"
         if self.key.text().strip() and p != "claude-cli":
             try:
@@ -904,6 +1101,8 @@ class UI:
         self.on_quit = None
         self.on_setup = None
         self.prev_fg = 0
+        self.last_status = ""
+        self.hotkey = cfg.hotkey          # the one that really got registered, see set_hotkey
         self._bridge = _Bridge()
         self._bridge.run.connect(lambda fn: fn(), Qt.ConnectionType.QueuedConnection)
         self.island = Island(self)
@@ -911,13 +1110,13 @@ class UI:
         self.menu = self._build_menu()
         self.tray = self._build_tray()
         self.settings_dlg = None
-        self.overlay.show()
         self.island.show()
+        self.island.hwnd = int(self.island.winId())
         # DRIFT_SHOW_IN_RECORDINGS=1 keeps the island visible to screen recorders (demos).
         self.capture_excluded = False
         if os.environ.get("DRIFT_SHOW_IN_RECORDINGS") != "1":
             self.capture_excluded = win32ui.exclude_from_capture(int(self.overlay.winId()))
-            win32ui.exclude_from_capture(int(self.island.winId()))
+            win32ui.exclude_from_capture(self.island.hwnd)
         self._fg_timer = QTimer()
         self._fg_timer.setInterval(300)
         self._fg_timer.timeout.connect(self._track_foreground)
@@ -926,6 +1125,23 @@ class UI:
         self._top_timer.setInterval(1500)
         self._top_timer.timeout.connect(self._keep_on_top)
         self._top_timer.start()
+        app.primaryScreenChanged.connect(self._watch_screen)
+        self._screen = None
+        self._watch_screen()
+
+    def _watch_screen(self, *_):
+        """Stay centered when the resolution, scaling or main monitor changes."""
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None and screen is not self._screen:
+            self._screen = screen
+            screen.geometryChanged.connect(self._replace)
+            screen.logicalDotsPerInchChanged.connect(self._replace)
+        self._replace()
+
+    def _replace(self, *_):
+        if QGuiApplication.primaryScreen() is not None:
+            self.island.place()
+            self.overlay.place()
 
     # ---------------------------------------------------------------- threading
     def post(self, fn, *args) -> None:
@@ -953,18 +1169,24 @@ class UI:
         fg = win32ui.foreground()
         if fg and not win32ui.same_process(fg):
             self.prev_fg = fg
+        full = self.cfg.hide_in_fullscreen and self.island.state == "idle" and win32ui.is_fullscreen(fg)
+        if full == self.island.isVisible():
+            self.island.setVisible(not full)
 
     def _keep_on_top(self) -> None:
         for w in (self.overlay, self.island):
-            win32ui.keep_topmost(int(w.winId()))
+            if w.isVisible():
+                win32ui.keep_topmost(int(w.winId()))
 
     # ---------------------------------------------------------------- menu & tray
     def _build_menu(self) -> QMenu:
-        from .config import HISTORY_FILE, LOG_FILE
+        from .config import LOG_FILE
         m = QMenu()
         m.setStyleSheet(MENU_QSS)
         m.addAction("Talk", lambda: self.island.open_input(True))
-        m.addAction(f"Type  ({self.cfg.hotkey.title()})", lambda: self.island.open_input(False))
+        self._type_action = m.addAction("Type", lambda: self.island.open_input(False))
+        self._recent_menu = m.addMenu("Recent tasks")
+        self._recent_menu.setStyleSheet(MENU_QSS)
         modes = m.addMenu("Mode")
         modes.setStyleSheet(MENU_QSS)
         group = QActionGroup(modes)
@@ -980,12 +1202,45 @@ class UI:
         m.addSeparator()
         m.addAction("Set up Drift (connect a model)…", lambda: self.on_setup and self.on_setup())
         m.addAction("Settings…", self.open_settings)
-        m.addAction("History", lambda: HISTORY_FILE.exists() and os.startfile(HISTORY_FILE))
         m.addAction("Log", lambda: LOG_FILE.exists() and os.startfile(LOG_FILE))
         m.addSeparator()
         m.addAction("Quit Drift", lambda: self.on_quit and self.on_quit())
-        m.aboutToShow.connect(lambda: self._stop_action.setEnabled(bool(self.agent and self.agent.busy)))
+        m.aboutToShow.connect(self._refresh_menu)
         return m
+
+    def _refresh_menu(self) -> None:
+        self._stop_action.setEnabled(bool(self.agent and self.agent.busy))
+        self._recent_menu.clear()
+        tasks = self.recent_tasks()[-8:][::-1]
+        for t in tasks:
+            label = (t if len(t) <= 60 else t[:59] + "…").replace("&", "&&")
+            self._recent_menu.addAction(label, lambda tt=t: self._edit_task(tt))
+        self._recent_menu.setEnabled(bool(tasks))
+
+    def _edit_task(self, task: str) -> None:
+        self.island.open_input(False)
+        self.island.edit.setText(task)
+
+    def recent_tasks(self) -> list[str]:
+        """What the user asked before, oldest first, without repeats."""
+        from .config import HISTORY_FILE
+        out: dict[str, None] = {}
+        try:
+            for line in HISTORY_FILE.read_text(encoding="utf-8").splitlines()[-60:]:
+                try:
+                    task = str(json.loads(line)["task"]).split("\n")[0]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                out.pop(task, None)
+                out[task] = None
+        except OSError:
+            pass
+        return list(out)
+
+    def set_hotkey(self, spec: str) -> None:
+        self.hotkey = spec
+        self._type_action.setText(f"Type  ({spec.title()})" if spec else "Type")
+        self.tray.setToolTip("Drift: click the island" + (f" or press {spec.title()}" if spec else ""))
 
     def _build_tray(self) -> QSystemTrayIcon:
         pm = QPixmap(64, 64)
@@ -1004,7 +1259,7 @@ class UI:
         p.drawEllipse(QPointF(22, 32), 8, 8)
         p.end()
         tray = QSystemTrayIcon(QIcon(pm))
-        tray.setToolTip("Drift: click the island or press " + self.cfg.hotkey.title())
+        tray.setToolTip("Drift: click the island")
         tray.setContextMenu(self.menu)
         tray.activated.connect(lambda reason: reason == QSystemTrayIcon.ActivationReason.Trigger
                                and self.island.open_input(self.cfg.click_to_talk))
@@ -1041,11 +1296,15 @@ class UI:
         def _do():
             if step:
                 self.island.step = step
+            if text:
+                self.last_status = text
+            if self.island.state in ("listen", "type"):
+                return                    # the user is talking to us; shown when they are done
             if self.island.state != "work":
                 self.overlay.marks = []
-                self.island.set_state("work", text)
-            else:
-                self.island.text = text
+                self.island.set_state("work", text or self.last_status)
+            elif text:
+                self.island.set_text(text)
         self.post(_do)
 
     def note(self, text: str) -> None:
@@ -1062,6 +1321,9 @@ class UI:
     def mark(self, x: int, y: int, label: str) -> None:
         self.post(self.overlay.mark, x, y, label)
 
+    def clear_marks(self) -> None:
+        self.post(self.overlay.clear)
+
     def prepare_capture(self) -> None:
         if not self.capture_excluded:
             self.call(lambda: self.overlay.clear(marks=True), timeout=2)
@@ -1069,13 +1331,7 @@ class UI:
 
     def passthrough(self, on: bool) -> None:
         """Let Drift's own clicks fall through the island while it acts."""
-        hwnd = int(self.island.winId())
-        style = win32ui.user32.GetWindowLongPtrW(hwnd, win32ui.GWL_EXSTYLE)
-        if on:
-            style |= win32ui.WS_EX_TRANSPARENT | win32ui.WS_EX_LAYERED
-        else:
-            style &= ~win32ui.WS_EX_TRANSPARENT
-        win32ui.user32.SetWindowLongPtrW(hwnd, win32ui.GWL_EXSTYLE, style)
+        self.island.set_acting(on)
 
     def confirm(self, question: str) -> bool:
         def start():
@@ -1091,10 +1347,12 @@ class UI:
     def finish(self, answer: str, ok: bool) -> None:
         def _do():
             self.island.step = 0
+            self.last_status = ""
             self.island.set_state("answer", answer, icon="✓" if ok else "✕",
-                                  hold=min(25, 6 + len(answer) / 14))
+                                  hold=min(30, 5 + len(answer) / 14))
             self.overlay.fade_companion()
-            QTimer.singleShot(12000, lambda: self.overlay.marks.clear())
+            marks = self.overlay.marks
+            QTimer.singleShot(12000, marks.clear)
         self.post(_do)
 
     def toast(self, text: str, sub: str = "", secs: float = 6) -> None:

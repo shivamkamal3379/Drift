@@ -5,12 +5,17 @@ import base64
 import ctypes
 import io
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import mss
-from PIL import Image
+from PIL import Image, ImageChops
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.OpenProcess.restype = ctypes.c_void_p
+user32.GetForegroundWindow.restype = ctypes.c_void_p
+user32.GetWindowTextLengthW.argtypes = (ctypes.c_void_p,)
+user32.GetWindowTextW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int)
 
 # Stay inside the limits every current Claude model accepts without resizing,
 # so the coordinates Claude returns are pixels of the exact image we sent.
@@ -47,6 +52,7 @@ class Shot:
     img_w: int          # pixels of the image sent to the model
     img_h: int
     jpeg_b64: str
+    thumb: Image.Image | None = field(default=None, repr=False)   # small grayscale copy, to spot changes
 
     def to_screen(self, x: float, y: float) -> tuple[int, int]:
         x = min(max(float(x), 0), self.img_w - 1)
@@ -65,18 +71,61 @@ def primary_monitor() -> dict:
         return {"left": mon["left"], "top": mon["top"], "width": mon["width"], "height": mon["height"]}
 
 
-def capture() -> Shot:
+def _grab() -> tuple[dict, Image.Image]:
     with mss.MSS() as m:
         mon = m.monitors[1]
         raw = m.grab(mon)
-    img = Image.frombytes("RGB", raw.size, raw.rgb)
-    w, h = resized_size(img.width, img.height)
-    if (w, h) != img.size:
-        img = img.resize((w, h), Image.LANCZOS)
+    return mon, Image.frombuffer("RGB", raw.size, raw.bgra, "raw", "BGRX", 0, 1)
+
+
+def _thumb(img: Image.Image) -> Image.Image:
+    return img.reduce(4).convert("L")
+
+
+def capture() -> Shot:
+    mon, img = _grab()
+    size = img.size
+    thumb = _thumb(img)
+    w, h = resized_size(*size)
+    if (w, h) != size:
+        img = img.resize((w, h), Image.BICUBIC)
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=82, optimize=True)
-    return Shot(mon["left"], mon["top"], raw.size[0], raw.size[1], w, h,
-                base64.b64encode(buf.getvalue()).decode("ascii"))
+    img.save(buf, "JPEG", quality=85)
+    return Shot(mon["left"], mon["top"], size[0], size[1], w, h,
+                base64.b64encode(buf.getvalue()).decode("ascii"), thumb)
+
+
+def glance() -> Image.Image:
+    """A quick low-resolution look at the screen, only for comparing."""
+    return _thumb(_grab()[1])
+
+
+def changed_pixels(a: Image.Image | None, b: Image.Image | None) -> int:
+    """How many (quarter-resolution) pixels differ visibly between two glances."""
+    if a is None or b is None or a.size != b.size:
+        return 1 << 30
+    hist = ImageChops.difference(a, b).histogram()
+    return sum(hist[17:])
+
+
+def foreground_window() -> int:
+    return user32.GetForegroundWindow() or 0
+
+
+def foreground_process() -> str:
+    """Lowercase exe name of the window in front, like "chrome.exe"; "" if unknown."""
+    pid = ctypes.c_ulong()
+    user32.GetWindowThreadProcessId(ctypes.c_void_p(foreground_window()), ctypes.byref(pid))
+    handle = kernel32.OpenProcess(0x1000, False, pid.value)     # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buf, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+        if not kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, buf, ctypes.byref(size)):
+            return ""
+        return buf.value.rsplit("\\", 1)[-1].lower()
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
 def foreground_title() -> str:

@@ -5,7 +5,7 @@ Each turn you receive a screenshot of the primary display plus a short status: t
 
 {"say": "...", "actions": [...], "done": false, "answer": ""}
 
-- say: one short sentence for the user about what you are doing now (12 words max).
+- say: one short sentence for the user about what you are doing now (12 words max). Write say and answer in the language the user used.
 - actions: 0 to 6 actions to perform now, in order. x and y are pixel coordinates in THIS screenshot (origin top-left), never normalized.
 - done: true only when the request is complete and you can see the result in the screenshot, or when you must stop (impossible, needs the user, unsafe). If you still need to check the effect of your actions, leave done false and look at the next screenshot.
 - answer: when done, a short, friendly reply: the result, the answer to the user's question, or why you stopped. Otherwise "".
@@ -16,7 +16,7 @@ Actions:
 {"do":"key","keys":"ctrl+l"}   one key or combo: ctrl, shift, alt, win, enter, tab, esc, backspace, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, space, letters, digits, punctuation
 {"do":"scroll","x":X,"y":Y,"amount":-5}   wheel notches over (x,y): negative = down, positive = up
 {"do":"drag","x":X,"y":Y,"x2":X2,"y2":Y2,"label":"..."}
-{"do":"open","target":"notepad"}   launches an app by name through Start search, or opens a URL ("https://...") in the default browser
+{"do":"open","target":"notepad"}   launches an installed app by name, or opens a URL ("https://...") in the default browser
 {"do":"wait","seconds":1.5}
 {"do":"point","x":X,"y":Y,"label":"..."}   only shows the user a spot on screen; no input
 
@@ -25,6 +25,8 @@ Add "risky": true to any action that sends a message or email, posts or publishe
 Rules:
 - Aim at the visual center of the target. Make each label name the element clearly (shown to the user next to the cursor).
 - Prefer reliable keyboard shortcuts: ctrl+l for a browser's address bar, ctrl+t for a new tab, win to search for apps, alt+tab to switch windows.
+- Be quick: put steps that surely follow each other in one reply, e.g. click a search box, then type "text\\n". Open a known page directly by URL instead of clicking your way there, e.g. https://www.youtube.com/results?search_query=lofi+music.
+- The user may refer to earlier requests ("play the first one", "now close it", "continue"). Use the session context and the screen to work out what they mean.
 - Click a text field before typing into it unless it clearly already has focus. To replace existing text use ctrl+a first.
 - After any action that changes the screen a lot (opening an app, loading a page, opening a menu or dialog), end the list there and look at the next screenshot. Never chain clicks on things you cannot see yet.
 - If something did not work, try a different approach instead of repeating the same action.
@@ -35,8 +37,11 @@ Rules:
 - A small black pill at the top center of the screen and a violet arrow cursor with a label are Drift's own interface. Ignore them; never click them.
 """
 
-GUIDE_NOTE = ("GUIDE MODE: do not act. Use only \"point\" actions (up to 6, in the order the user "
-              "should follow) to show where things are, explain the steps in answer, and set done true.")
+GUIDE_NOTE = ("GUIDE MODE: do not act, teach. Take the user through it one step at a time: reply with ONE \"point\" "
+              "action at the exact thing to click or type into next (up to 6 only when they asked to see several "
+              "things), and put the instruction in say, like \"Click the search box and type lofi\". Leave done false; "
+              "you get a new screenshot after the user has done it. Set done true with a short answer when they are "
+              "finished, or straight away when they only asked where something is or what it means.")
 
 DRY_RUN_NOTE = ("DRY RUN: nothing you output will be performed; it will only be shown to the user. "
                 "Give the actions you would take for this first step, set done true, and summarize "

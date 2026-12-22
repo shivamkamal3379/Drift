@@ -1,4 +1,4 @@
-"""The agent loop: screenshot -> Claude -> actions -> screenshot ..."""
+"""The agent loop: screenshot -> model -> actions -> screenshot ..."""
 from __future__ import annotations
 
 import json
@@ -8,53 +8,109 @@ import re
 import threading
 import time
 import webbrowser
+from collections import deque
 
-from . import instant, screen, winput
+from . import apps, instant, screen, winput
 from .brain import Brain, BrainError
 from .config import Config, append_history
 from .prompts import DRY_RUN_NOTE, GUIDE_NOTE
 
 log = logging.getLogger("drift.agent")
 
+# A second net under the model's own "risky" flag. These words mean trouble anywhere in a label...
 RISKY_WORDS = re.compile(
-    r"\b(send|post|publish|delete|remove|erase|buy|purchase|pay|checkout|check out|order|"
-    r"transfer|submit|confirm|uninstall|format|reset|sign out|log out|unsubscribe|empty trash|"
-    r"place order|tweet|reply all|forward)\b", re.I)
+    r"\b(send|publish|delete|erase|buy|purchase|pay|checkout|check out|place (?:your )?order|transfer|submit|"
+    r"uninstall|sign out|log out|unsubscribe|empty (?:trash|recycle bin)|reply all|factory reset)\b", re.I)
+# ...and these only as a command: "Post", "Confirm booking", "Remove button", not "Blog post" or "Sort order".
+RISKY_COMMANDS = re.compile(
+    r"^(?:the\s+)?(?:post|tweet|confirm|remove|order(?: now)?|reset|format|forward)"
+    r"(?:\s+(?:button|now|all|it|this|email|message|mail|disk|drive|order|payment|booking|account|pc)\b.*)?$", re.I)
+RISKY_KEYS = {"shift+delete", "alt+f4", "win+l"}
+SUBMIT_KEYS = {"enter", "return", "ctrl+enter", "ctrl+return"}
+# Where Enter sends a message or runs a command
+SENDS_ON_ENTER = re.compile(
+    r"whatsapp|telegram|slack|discord|microsoft teams|messenger|instagram|signal|gmail|outlook|google chat|"
+    r"^run$|powershell|command prompt|cmd\.exe|terminal|git bash|\bssh\b", re.I)
+SENDING_APPS = {"whatsapp.exe", "whatsapp.root.exe", "telegram.exe", "slack.exe", "discord.exe", "ms-teams.exe",
+                "teams.exe", "signal.exe", "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+                "conhost.exe", "mintty.exe", "olk.exe", "outlook.exe"}
+RUNS_CODE = re.compile(r"\.(exe|bat|cmd|ps1|vbs|js|jse|wsf|msi|scr|com|reg|hta|lnk|jar|py)$", re.I)
+
 MOUSE_TAKEOVER_PX = 40
+CONTEXT_SECONDS = 15 * 60
+GUIDE_WAIT_SECONDS = 120
+ENTER_VK = 0x0D
 
 
 class Stopped(Exception):
     pass
 
 
+class Replan(Exception):
+    """The user added an instruction: drop the queued actions and look again."""
+
+
 class Agent:
-    def __init__(self, cfg: Config, brain: Brain, ui):
+    def __init__(self, cfg: Config, brain: Brain, ui, interactive: bool = True):
         self.cfg = cfg
         self.brain = brain
         self.ui = ui
+        self.interactive = interactive    # someone is at the screen: guide mode can wait for them
         self.stop_event = threading.Event()
         self.takeover = threading.Event()
         self.executing = False            # True only while we are injecting input
         self.busy = False
         self._session = None
         self._expected_cursor: tuple[int, int] | None = None
+        self._resume = threading.Event()  # cleared while the user is talking to us mid-task
+        self._resume.set()
+        self._steer: list[str] = []
+        self._steps = 0
+        self._stop_reason = "Stopped."
+        self._user_enter = threading.Event()
+        self._recent: deque[tuple[float, str, str]] = deque(maxlen=3)
 
     # ------------------------------------------------------------ control
     def request_stop(self, reason: str = "Stopped.") -> None:
         if self.busy:
             self._stop_reason = reason
             self.stop_event.set()
+            self._resume.set()
+            self.ui.cancel_confirm()
             s = self._session
             if s:
-                s.kill()
+                threading.Thread(target=s.kill, daemon=True).start()
+
+    def pause(self) -> None:
+        """Hold still while the user types or says something."""
+        if self.busy:
+            self._resume.clear()
+
+    def resume(self, instruction: str = "") -> None:
+        if instruction.strip():
+            self._steer.append(instruction.strip())
+        self._resume.set()
 
     def on_user_key(self, vk: int) -> None:
-        if self.executing:
+        if vk == ENTER_VK:
+            self._user_enter.set()
+        if self.executing and self._resume.is_set():
             self.takeover.set()
 
     def _check(self) -> None:
         if self.stop_event.is_set():
-            raise Stopped(getattr(self, "_stop_reason", "Stopped."))
+            raise Stopped(self._stop_reason)
+        if not self._resume.is_set():
+            was, self.executing = self.executing, False
+            self._resume.wait()
+            if self.stop_event.is_set():
+                raise Stopped(self._stop_reason)
+            time.sleep(0.25)             # focus is on its way back to the app
+            self.takeover.clear()
+            self._expected_cursor = winput.cursor_pos()
+            self.executing = was
+        if self._steer:
+            raise Replan
         if self.takeover.is_set():
             raise Stopped("You took over the keyboard, so I stopped.")
         if self.executing and self._expected_cursor:
@@ -67,7 +123,20 @@ class Agent:
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             self._check()
-            time.sleep(0.05)
+            time.sleep(0.04)
+
+    def _settle(self, most: float | None = None) -> None:
+        """Wait until the screen stops changing, so slow pages get time and fast ones cost none."""
+        end = time.monotonic() + (self.cfg.settle_max if most is None else most)
+        self._sleep(0.12)
+        last, quiet = screen.glance(), 0
+        while time.monotonic() < end:
+            self._sleep(0.08)
+            now = screen.glance()
+            quiet = quiet + 1 if screen.changed_pixels(last, now) < 40 else 0
+            last = now
+            if quiet >= 2:
+                return
 
     # ------------------------------------------------------------ entry
     def start(self, task: str, mode: str) -> None:
@@ -76,24 +145,28 @@ class Agent:
         self.busy = True
         self.stop_event.clear()
         self.takeover.clear()
+        self._resume.set()
+        self._steer.clear()
+        self._steps = 0
         self._stop_reason = "Stopped."
         threading.Thread(target=self._run, args=(task, mode), daemon=True, name="agent").start()
 
     def _run(self, task: str, mode: str) -> None:
         started = time.time()
-        answer, ok, steps = "", True, 0
+        answer, ok = "", True
         try:
             self.ui.status("Starting…", working=True)
-            self._expected_cursor = winput.cursor_pos()
             acts = instant.parse(task) if self.cfg.instant_commands else None
             if acts is not None:
                 answer = self._run_instant(acts, mode)
             else:
-                answer, steps = self._run_model(task, mode)
+                answer = self._run_model(task, mode)
         except Stopped as e:
             answer, ok = str(e), False
+        except Replan:       # only while an instant command runs: it is over in a blink
+            answer = "Done."
         except BrainError as e:
-            answer, ok = (str(e) if str(e) != "cancelled" else getattr(self, "_stop_reason", "Stopped.")), False
+            answer, ok = (self._stop_reason if self.stop_event.is_set() or str(e) == "cancelled" else str(e)), False
         except OSError as e:
             answer, ok = f"Windows blocked the input: {e}", False
         except Exception as e:  # keep the app alive whatever happens
@@ -102,148 +175,240 @@ class Agent:
         finally:
             self.executing = False
             winput.release_all_modifiers()
-            if self._session:
-                cost = self._session.cost
-                self._session.kill()
-                self._session = None
-            else:
-                cost = 0.0
+            session, self._session = self._session, None
+            cost = session.cost if session else 0.0
+            if session:
+                session.kill()
+            answer = answer or ("Done." if ok else "Stopped.")
+            self._recent.append((time.time(), task, answer))
             self.busy = False
             self.brain.prewarm()
-        append_history({"time": started, "task": task, "mode": mode, "ok": ok, "steps": steps,
+        append_history({"time": started, "task": task, "mode": mode, "ok": ok, "steps": self._steps,
                         "answer": answer, "seconds": round(time.time() - started, 1),
                         "cost_usd_equiv": round(cost, 4)})
-        self.ui.finish(answer or ("Done." if ok else "Stopped."), ok)
+        self.ui.finish(answer, ok)
 
     # ------------------------------------------------------------ instant
     def _run_instant(self, acts: list[dict], mode: str) -> str:
-        shot = None
-        for a in acts:
-            if a.get("do") in ("click", "scroll", "drag", "point") and not a.get("here"):
-                shot = shot or screen.capture()
-        labels = ", ".join(a.get("label") or a.get("target") or a.get("text", "")[:30] or a["do"] for a in acts)
+        labels = ", ".join(a.get("label") or describe(a) for a in acts)
         if mode != "drive":
-            return f"{'Dry run' if mode == 'dry-run' else 'Guide'}: would {labels} (instant command, no model)."
-        self.ui.status(f"Instant: {labels}", working=True)
+            return f"{MODE_WORD.get(mode, mode)}: would {labels} (instant command, no model)."
+        self.ui.status(labels[:1].upper() + labels[1:], working=True)
         for a in acts:
-            self._perform(a, shot)
-        return f"Done: {labels}."
+            result = self._perform(a, None)
+            if result.startswith(("failed", "open failed")):
+                return result
+        return f"{labels[:1].upper() + labels[1:]} ✓"
 
     # ------------------------------------------------------------ model loop
-    def _run_model(self, task: str, mode: str) -> tuple[str, int]:
-        self.ui.status("Waking up Claude…", working=True)
+    def _context_lines(self) -> list[str]:
+        fresh = [(t, a) for when, t, a in self._recent if time.time() - when < CONTEXT_SECONDS]
+        if not fresh:
+            return []
+        return ["Earlier in this session (already finished, only for context):",
+                *(f"- User: {t[:200]} -> You: {a[:200]}" for t, a in fresh)]
+
+    def _ask(self, content: list[dict], task: str, mode: str, journal: list[str]) -> str:
+        """Ask the model; if its session died, continue once in a new one."""
+        try:
+            return self._session.ask(content, cancelled=self.stop_event.is_set)
+        except BrainError as e:
+            if not e.retryable or self.stop_event.is_set():
+                raise
+            log.warning("session lost (%s), continuing in a new one", e)
+            self.ui.status("Reconnecting to the model…", working=True)
+            self._session.kill()
+            self._session = self.brain.fresh()
+            recap = [f"User request: {task}", f"Mode: {mode}",
+                     "You are picking up this task halfway. Done so far:",
+                     *(f"- {j}" for j in journal[-12:] or ["(nothing yet)"])]
+            content = [*content[:-1], {"type": "text", "text": "\n".join(recap) + "\n" + content[-1]["text"]}]
+            return self._session.ask(content, cancelled=self.stop_event.is_set)
+
+    def _run_model(self, task: str, mode: str) -> str:
+        self.ui.status("Looking at your screen…", working=True)
         self._session = self.brain.take()
         results: list[str] = []
         recent: list[str] = []
+        journal: list[str] = []
+        before = None
         for step in range(1, self.cfg.max_steps + 1):
-            self._check()
-            self.ui.status("Looking at the screen…", working=True, step=step)
+            self._steps = step
+            steered = self._take_steer()
+            if steered:
+                task = f"{task}\nThe user then added: {steered}"
+                results.append(f"The user interrupted with a new instruction. Follow it now: {steered}")
+                recent = []
+            try:
+                self._check()
+            except Replan:
+                continue
             self.ui.prepare_capture()
             shot = screen.capture()
+            if before is not None and screen.changed_pixels(before, shot.thumb) < 12:
+                results.append("Note: the screen looks the same as before these actions, so they may have had no effect.")
             cx, cy = shot.to_image(*winput.cursor_pos())
             lines = []
             if step == 1:
-                lines.append(f"User request: {task}")
-                lines.append(f"Mode: {mode}")
+                lines += self._context_lines()
+                lines += [f"User request: {task}", f"Mode: {mode}"]
                 if mode == "guide":
                     lines.append(GUIDE_NOTE)
                 elif mode == "dry-run":
                     lines.append(DRY_RUN_NOTE)
             else:
                 lines.append(f"Step {step} of at most {self.cfg.max_steps}. Results of your last actions:")
-                lines.extend(f"- {r}" for r in results) if results else lines.append("- (none)")
+                lines.extend(f"- {r}" for r in results or ["(none)"])
                 lines.append(f"Reminder, the user's request: {task}")
             lines.append(f"Screenshot: {shot.img_w}x{shot.img_h} px. Foreground window: "
-                         f"{json.dumps(screen.foreground_title())}. Mouse at ({cx},{cy}).")
+                         f"{json.dumps(screen.foreground_title(), ensure_ascii=False)}. Mouse at ({cx},{cy}).")
             content = [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                              "data": shot.jpeg_b64}},
                 {"type": "text", "text": "\n".join(lines)},
             ]
-            self.ui.status("Thinking…", working=True, step=step)
+            self.ui.status("Thinking…" if step == 1 else "", working=True, step=step)
             t0 = time.monotonic()
-            reply = self._session.ask(content, cancelled=self.stop_event.is_set)
+            reply = self._ask(content, task, mode, journal)
             log.info("step %d: %.1fs reply=%s", step, time.monotonic() - t0, reply[:600])
-            self._check()
-            plan = parse_reply(reply)
-            if plan is None:
-                results = ["Your reply was not valid JSON. Reply with exactly one JSON object."]
-                continue
-            say = str(plan.get("say") or "").strip()
-            if say:
-                self.ui.status(say, working=True, step=step)
-            actions = [a for a in (plan.get("actions") or []) if isinstance(a, dict)][:8]
-            done = bool(plan.get("done"))
-            answer = str(plan.get("answer") or "").strip()
-
-            if mode in ("guide", "dry-run"):
-                self._show_only(actions, shot)
-                return (answer or say or "Here's what I'd do."), step
-
-            results = []
-            for a in actions:
+            results, before = [], None
+            try:
                 self._check()
-                results.append(self._perform(a, shot))
-            if done:
-                return (answer or say or "Done."), step
-            # loop detection: same actions three times in a row
-            sig = json.dumps(actions, sort_keys=True)
-            recent = (recent + [sig])[-3:]
-            if len(recent) == 3 and len(set(recent)) == 1 and actions:
-                results.append("You have repeated the same actions three times with no progress. "
-                               "Try something different or stop with done=true.")
-            self._sleep(self.cfg.settle_seconds)
-        return f"I stopped after {self.cfg.max_steps} steps without finishing.", self.cfg.max_steps
+                plan = parse_reply(reply)
+                if plan is None:
+                    results = ["Your reply was not valid JSON. Reply with exactly one JSON object."]
+                    continue
+                say = str(plan.get("say") or "").strip()
+                if say:
+                    journal.append(say)
+                    self.ui.status(say, working=True, step=step)
+                acts = plan.get("actions")
+                actions = [a for a in acts if isinstance(a, dict)][:8] if isinstance(acts, list) else []
+                done = bool(plan.get("done"))
+                answer = str(plan.get("answer") or "").strip()
+
+                if mode == "dry-run" or (mode == "guide" and not self.interactive):
+                    self._show_only(actions, shot)
+                    return answer or say or "Here's what I'd do."
+                if mode == "guide":
+                    self._show_only(actions, shot)
+                    if done or not actions:
+                        return answer or say or "That's it."
+                    if not self._wait_for_user():
+                        return "I'll stop guiding here. Ask me again whenever you're ready."
+                    results = ["The user acted. Check the new screenshot and guide the next step."]
+                    continue
+
+                acted = False
+                for a in actions:
+                    self._check()
+                    results.append(self._perform(a, shot))
+                    acted = acted or str(a.get("do", "")).lower() not in ("wait", "point", "move")
+                if done:
+                    return answer or say or "Done."
+                # loop detection: same actions three times in a row
+                sig = json.dumps(actions, sort_keys=True)
+                recent = (recent + [sig])[-3:]
+                if len(recent) == 3 and len(set(recent)) == 1 and actions:
+                    results.append("You have repeated the same actions three times with no progress. "
+                                   "Try something different or stop with done=true.")
+                if actions:
+                    self._settle()
+                before = shot.thumb if acted else None
+            except Replan:
+                continue
+        return f"I stopped after {self.cfg.max_steps} steps without finishing. Say “continue” and I'll keep going."
+
+    def _take_steer(self) -> str:
+        texts, self._steer = self._steer, []
+        return " ".join(texts)
 
     def _show_only(self, actions: list[dict], shot) -> None:
         n = 0
+        points = [a for a in actions if "x" in a and "y" in a]
         for a in actions:
             if "x" in a and "y" in a:
-                x, y = shot.to_screen(a["x"], a["y"])
+                x, y = shot.to_screen(_num(a["x"]), _num(a["y"]))
                 n += 1
-                self.ui.fly(x, y, f"{n}. {describe(a)}")
-                self.ui.mark(x, y, f"{n}. {describe(a)}")
+                text = f"{n}. {describe(a)}" if len(points) > 1 else describe(a)
+                self.ui.fly(x, y, text)
+                self.ui.mark(x, y, text)
                 self._sleep(0.35)
             elif a.get("do") != "wait":
                 n += 1
                 self.ui.note(f"{n}. {describe(a)}")
 
+    def _wait_for_user(self) -> bool:
+        """Guide mode: wait until the user clicks or presses Enter, then let the screen settle."""
+        self._user_enter.clear()
+        while winput.left_button_down():
+            self._sleep(0.03)
+        end = time.monotonic() + GUIDE_WAIT_SECONDS
+        while time.monotonic() < end:
+            self._sleep(0.03)
+            if self._user_enter.is_set() or winput.left_button_down():
+                self.ui.clear_marks()
+                self._settle(2.5)
+                return True
+        return False
+
     # ------------------------------------------------------------ actions
+    def _is_risky(self, a: dict) -> bool:
+        kind = str(a.get("do", "")).lower()
+        if a.get("risky"):
+            return True
+        if kind == "click":
+            label = str(a.get("label") or "").strip()
+            return bool(RISKY_WORDS.search(label) or RISKY_COMMANDS.match(label))
+        if kind == "key":
+            keys = str(a.get("keys", "")).lower().replace(" ", "")
+            return (keys in RISKY_KEYS or bool(RISKY_WORDS.search(str(a.get("label") or "")))
+                    or (keys in SUBMIT_KEYS and self._enter_sends()))
+        if kind == "type":
+            return "\n" in str(a.get("text", "")) and self._enter_sends()
+        if kind == "open":
+            t = str(a.get("target", "")).strip().strip('"')
+            return t.startswith("\\\\") or bool(RUNS_CODE.search(t) and re.search(r"[\\/]", t)
+                                               and not re.match(r"https?://", t, re.I))
+        return False
+
+    @staticmethod
+    def _enter_sends() -> bool:
+        return (screen.foreground_process() in SENDING_APPS
+                or bool(SENDS_ON_ENTER.search(screen.foreground_title())))
+
     def _confirm_if_risky(self, a: dict) -> None:
-        if not self.cfg.confirm_risky:
-            return
-        text = " ".join(str(a.get(k, "")) for k in ("label", "text", "target"))
-        risky = bool(a.get("risky")) or (a.get("do") in ("click", "key") and RISKY_WORDS.search(text))
-        if a.get("do") == "key" and str(a.get("keys", "")).lower().replace(" ", "") in ("shift+delete", "alt+f4"):
-            risky = True
-        if not risky:
+        if not self.cfg.confirm_risky or not self._is_risky(a):
             return
         self.executing = False
         ok = self.ui.confirm(f"Allow this? {describe(a)}")
-        self._expected_cursor = winput.cursor_pos()
+        if self.stop_event.is_set():
+            raise Stopped(self._stop_reason)
         if not ok:
             raise Stopped(f"You declined: {describe(a)}. I stopped there.")
 
     def _perform(self, a: dict, shot) -> str:
         kind = str(a.get("do", "")).lower()
-        label = describe(a)
-        self._confirm_if_risky(a)
-        self._check()
         try:
+            label = describe(a)
+            self._confirm_if_risky(a)
+            # The user is free to move the mouse while the model thinks; only movement from here on counts.
+            self._expected_cursor = winput.cursor_pos()
+            self._check()
             if kind in ("click", "move", "point", "scroll", "drag") and not a.get("here"):
                 if shot is None:
-                    return f"skipped {label}: no screenshot"
-                x, y = shot.to_screen(a.get("x", 0), a.get("y", 0))
+                    return f"failed {label}: no screenshot"
+                x, y = shot.to_screen(_num(a.get("x")), _num(a.get("y")))
                 self.ui.fly(x, y, label)
                 self._check()
             elif kind == "scroll":
                 x, y = winput.cursor_pos()
+            self._expected_cursor = winput.cursor_pos()
             self.executing = True
             self.ui.passthrough(True)
             if kind == "click":
-                btn = str(a.get("button", "left")).lower()
-                clicks = int(a.get("clicks", 1) or 1)
-                winput.click(x, y, btn, clicks)
+                clicks = int(_num(a.get("clicks"), 1))
+                winput.click(x, y, str(a.get("button") or "left").lower(), clicks)
                 self._expected_cursor = (x, y)
                 self.ui.ripple(x, y)
                 return f"clicked {label}"
@@ -255,60 +420,102 @@ class Agent:
                 self.ui.mark(x, y, label)
                 return f"pointed at {label}"
             if kind == "scroll":
-                amt = int(a.get("amount", -5) or -5)
+                amt = int(_num(a.get("amount"), -5)) or -5
                 winput.scroll(x, y, amt, bool(a.get("horizontal")))
                 self._expected_cursor = (x, y)
                 return f"scrolled {amt:+d} at {label}"
             if kind == "drag":
-                x2, y2 = shot.to_screen(a.get("x2", 0), a.get("y2", 0))
+                x2, y2 = shot.to_screen(_num(a.get("x2")), _num(a.get("y2")))
                 winput.drag(x, y, x2, y2)
                 self._expected_cursor = (x2, y2)
                 return f"dragged {label}"
             if kind == "type":
-                text = str(a.get("text", ""))
-                self.ui.status(f"Typing “{text[:40]}{'…' if len(text) > 40 else ''}”", working=True)
-                n = winput.type_text(text, self.cfg.typing_delay_ms / 1000,
-                                     should_stop=lambda: self.stop_event.is_set() or self.takeover.is_set())
-                self._check()
-                return f"typed {n} characters"
+                return self._type(str(a.get("text") or ""))
             if kind == "key":
-                keys = str(a.get("keys", ""))
+                keys = str(a.get("keys") or "")
                 self.ui.status(f"Pressing {keys}", working=True)
-                winput.press(keys)
+                for _ in range(max(1, min(int(_num(a.get("times"), 1)), 30))):
+                    winput.press(keys)
                 return f"pressed {keys}"
             if kind == "open":
-                return self._open(str(a.get("target", "")))
+                return self._open(str(a.get("target") or ""))
             if kind == "wait":
                 self.executing = False
-                self._sleep(min(float(a.get("seconds", 1) or 1), 10))
+                self._sleep(min(_num(a.get("seconds"), 1), 10))
                 return "waited"
             return f"unknown action {kind!r} ignored"
-        except ValueError as e:
-            return f"failed {label}: {e}"
+        except (ValueError, TypeError) as e:
+            return f"failed {kind or 'action'}: {e}"
         finally:
             self.executing = False
             self.ui.passthrough(False)
 
+    def _type(self, text: str) -> str:
+        shown = text.strip().replace("\n", " ")
+        self.ui.status(f"Typing “{shown[:40]}{'…' if len(shown) > 40 else ''}”", working=True)
+
+        def interrupted():
+            return self.stop_event.is_set() or self.takeover.is_set() or not self._resume.is_set()
+        # long texts go faster, so a paragraph doesn't take ten seconds
+        delay = min(self.cfg.typing_delay_ms / 1000, 2.5 / max(len(text), 1))
+        n = 0
+        while n < len(text):
+            n += winput.type_text(text[n:], delay, should_stop=interrupted)
+            self._check()        # waits here if the user paused us, then types the rest
+        return f"typed {n} characters"
+
     def _open(self, target: str) -> str:
-        target = target.strip()
+        target = target.strip().strip('"')
         if not target:
             return "open failed: no target"
         self.ui.status(f"Opening {target}", working=True)
         if re.match(r"^https?://", target, re.I):
             webbrowser.open(target)
-            self._sleep(1.5)
+            self._wait_new_window(2.0)
             return f"opened {target} in the browser"
-        if os.path.exists(target):
-            os.startfile(target)
-            self._sleep(1.5)
+        if os.path.isabs(target) and os.path.exists(target):
+            apps.launch(target)
+            self._wait_new_window()
             return f"opened {target}"
+        found = apps.resolve(target)
+        if found:
+            kind, path = found
+            try:
+                if kind == "site":
+                    webbrowser.open(path)
+                else:
+                    apps.launch(path)
+                self._wait_new_window(2.0 if kind == "site" else 4.0)
+                return f"opened {target}"
+            except OSError as e:
+                log.info("direct launch of %s failed: %s", target, e)
         winput.press("win")
-        self._sleep(0.8)
+        self._sleep(0.7)
         winput.type_text(target, 0.01)
-        self._sleep(0.9)
+        self._sleep(0.8)
         winput.press("enter")
-        self._sleep(1.8)
+        self._wait_new_window()
         return f"launched {target} via Start search"
+
+    def _wait_new_window(self, most: float = 4.0) -> None:
+        """Return soon after a different window comes to the front."""
+        self.executing = False       # nothing is being injected, so the mouse is the user's
+        first, end = screen.foreground_window(), time.monotonic() + most
+        while time.monotonic() < end:
+            self._sleep(0.05)
+            if screen.foreground_window() not in (0, first):
+                self._sleep(0.25)
+                return
+
+
+MODE_WORD = {"dry-run": "Dry run", "guide": "Guide"}
+
+
+def _num(v, default: float = 0) -> float:
+    """A number from the model, which sometimes sends "120" or null."""
+    if v is None or v == "":
+        return default
+    return float(v)
 
 
 def describe(a: dict) -> str:
@@ -316,14 +523,19 @@ def describe(a: dict) -> str:
     label = str(a.get("label") or "").strip()
     if kind == "type":
         t = str(a.get("text", ""))
-        return f"type “{t[:40]}{'…' if len(t) > 40 else ''}”"
+        shown = t.strip().replace("\n", " ")
+        enter = " and press Enter" if t.endswith("\n") else ""
+        return f"type “{shown[:40]}{'…' if len(shown) > 40 else ''}”{enter}"
     if kind == "key":
         return f"press {a.get('keys', '')}"
     if kind == "open":
         return f"open {a.get('target', '')}"
     if kind == "scroll":
-        amt = int(a.get("amount", -5) or -5)
-        return label or ("scroll down" if amt < 0 else "scroll up")
+        try:
+            down = _num(a.get("amount"), -5) < 0
+        except (TypeError, ValueError):
+            down = True
+        return label or ("scroll down" if down else "scroll up")
     if kind == "wait":
         return "wait"
     verb = {"click": "click", "move": "move to", "point": "", "drag": "drag"}.get(kind, kind)

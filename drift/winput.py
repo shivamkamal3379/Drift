@@ -223,6 +223,11 @@ def cursor_pos() -> tuple[int, int]:
     return pt.x, pt.y
 
 
+def left_button_down() -> bool:
+    swapped = user32.GetSystemMetrics(23)       # SM_SWAPBUTTON
+    return bool(user32.GetAsyncKeyState(0x02 if swapped else 0x01) & 0x8000)
+
+
 def move(x: int, y: int) -> None:
     user32.SetCursorPos(int(x), int(y))
 

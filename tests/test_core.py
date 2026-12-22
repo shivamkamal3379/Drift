@@ -114,3 +114,95 @@ def test_config_env_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("DRIFT_MODEL", "qwen2.5vl")
     cfg = config.Config.load()
     assert cfg.provider == "ollama" and cfg.model == "qwen2.5vl"
+
+
+def test_env_overrides_never_reach_the_config_file(monkeypatch, tmp_path):
+    from drift import config
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setenv("DRIFT_PROVIDER", "ollama")
+    cfg = config.Config.load()
+    cfg.mode = "guide"
+    cfg.save()
+    monkeypatch.delenv("DRIFT_PROVIDER")
+    again = config.Config.load()
+    assert again.provider == "claude-cli" and again.mode == "guide"
+
+
+@pytest.mark.parametrize("text,url", [
+    ("search lofi on youtube", "https://www.youtube.com/results?search_query=lofi"),
+    ("Open YouTube and search for cat videos.", "https://www.youtube.com/results?search_query=cat+videos"),
+    ("search C++ on google", "https://www.google.com/search?q=C%2B%2B"),
+])
+def test_instant_searches(text, url):
+    assert instant.parse(text)[0]["target"] == url
+
+
+@pytest.mark.parametrize("text", ["open youtube and search lofi and play the first one", "open notepad and write hi",
+                                  "search for the settings icon", "open the last file I edited", "mera resume kholo"])
+def test_bigger_requests_go_to_the_model(text):
+    assert instant.parse(text) is None
+
+
+def test_app_lookup(monkeypatch):
+    from drift import apps
+    monkeypatch.setattr(apps, "_index", {})
+    apps._set([{"Name": "Google Chrome", "AppID": "Chrome"}, {"Name": "Uninstall Foo", "AppID": "x"},
+               {"Name": "Visual Studio Code", "AppID": "Code"}, {"Name": "Foo Player", "AppID": "foo"}])
+    assert apps.resolve("Chrome") == ("app", "shell:AppsFolder\\Chrome")
+    assert apps.resolve("vs code")[1].endswith("Code")
+    assert apps.resolve("foo")[1].endswith("foo")
+    assert apps.resolve("my downloads folder") == ("folder", "shell:Downloads")
+    assert apps.resolve("youtube")[0] == "site"
+    assert apps.resolve("some app I don't have") is None
+
+
+@pytest.fixture
+def server():
+    """A local web server that answers with a scripted list of (status, json)."""
+    import http.server
+    import json
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            srv.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            status, body = srv.script.pop(0)
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.seen, srv.script = [], []
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv
+    srv.shutdown()
+
+
+OK = {"choices": [{"message": {"content": "hi"}}]}
+ASK = [{"type": "text", "text": "hello"}]
+
+
+def _session(server, provider="openai-compatible"):
+    from drift.providers.openai_compat import OpenAICompatSession
+    return OpenAICompatSession(provider, f"http://127.0.0.1:{server.server_port}", "m", "sys", None)
+
+
+def test_brief_outages_are_retried(server):
+    server.script = [(503, {}), (200, OK)]
+    assert _session(server).ask(ASK) == "hi" and len(server.seen) == 2
+
+
+def test_a_bad_key_is_not_retried(server):
+    from drift.providers import BrainError
+    server.script = [(401, {"error": "nope"})]
+    with pytest.raises(BrainError, match="API key was rejected"):
+        _session(server).ask(ASK)
+
+
+def test_token_limit_parameter_adapts(server):
+    server.script = [(400, {"error": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens'"}), (200, OK)]
+    assert _session(server).ask(ASK) == "hi"
+    assert "max_tokens" in server.seen[0] and "max_completion_tokens" in server.seen[1]

@@ -11,7 +11,11 @@ from abc import ABC, abstractmethod
 
 
 class BrainError(RuntimeError):
-    pass
+    """A readable error for the user. `retryable` means a new session may well succeed."""
+
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class Session(ABC):

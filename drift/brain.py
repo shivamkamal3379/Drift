@@ -18,6 +18,7 @@ class Brain:
         self._spare: Session | None = None
         self._spare_key = None
         self._lock = threading.Lock()
+        self._closed = False
 
     def _key(self):
         c = self.cfg
@@ -25,11 +26,13 @@ class Brain:
 
     def prewarm(self) -> None:
         """Start the slow Claude CLI ahead of time; API providers need no warm-up."""
-        if self.cfg.provider != "claude-cli":
+        if self.cfg.provider != "claude-cli" or self._closed:
             return
 
         def _start():
             with self._lock:
+                if self._closed:
+                    return
                 if self._spare and self._spare.alive() and self._spare_key == self._key():
                     return
                 if self._spare:
@@ -51,8 +54,13 @@ class Brain:
             s.kill()
         return make_session(self.cfg, SYSTEM_PROMPT, WORK_DIR)
 
+    def fresh(self) -> Session:
+        """A brand new session, for picking up a task after the old one died."""
+        return make_session(self.cfg, SYSTEM_PROMPT, WORK_DIR)
+
     def shutdown(self) -> None:
         with self._lock:
+            self._closed = True
             if self._spare:
                 self._spare.kill()
                 self._spare = None
