@@ -388,6 +388,9 @@ def loudness(data: bytes) -> float:
     return (sum(s * s for s in samples[::2]) / max(1, len(samples[::2]))) ** 0.5 / 32768
 
 
+MUTED = 0.0008      # a microphone that never gets louder than this gives no sound at all
+
+
 class Ear:
     """Tells speech from background noise by loudness, adapting to the room."""
 
@@ -395,7 +398,7 @@ class Ear:
         self.floor = 0.004
 
     def hears(self, level: float) -> bool:
-        voice = level > max(0.007, self.floor * 2.8)
+        voice = level > max(0.003, self.floor * 2.8)
         if level < self.floor:
             self.floor += (level - self.floor) * 0.3         # quieter than thought: believe it soon
         else:
@@ -431,6 +434,7 @@ class Listener:
         self.languages, self.pause, self.source = languages, pause, source
         self._stop, self._finish = threading.Event(), threading.Event()
         self._cancelled = False
+        self.silent = False      # set at the end: the microphone gave no sound at all
 
     def start(self) -> "Listener":
         threading.Thread(target=self._run, daemon=True, name="listener").start()
@@ -517,5 +521,6 @@ class Listener:
                 else:
                     drop.set()
                     heard = self._recognize(bytes(sound[begin:]))
+        self.silent = peak < MUTED
         log.info("heard %.1fs, noise %.4f, peak %.3f", len(sound) / second, ear.floor, peak)
         return f"{written} {heard}".strip()

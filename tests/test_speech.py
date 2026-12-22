@@ -64,6 +64,20 @@ def test_long_speech_is_written_piece_by_piece(monkeypatch):
     assert text == "One. Two."
 
 
+def test_a_quiet_voice_is_heard(monkeypatch):
+    text, _ = listen(monkeypatch, lambda s: "Open Chrome.", bytes(int(0.6 * RATE) * 2), tone(1.5, amp=200))
+    assert text == "Open Chrome."
+
+
+@pytest.mark.parametrize("amp,silent", [(1, True), (60, False)])
+def test_a_muted_microphone_is_noticed(monkeypatch, amp, silent):
+    monkeypatch.setattr(speech, "whisper", lambda: None)
+    monkeypatch.setattr(Listener, "NOTHING", 2)
+    done = threading.Event()
+    lis = Listener(lambda v: None, None, lambda t: done.set(), None, source=source(tone(3, amp=amp))).start()
+    assert done.wait(5) and lis.silent is silent
+
+
 def test_no_microphone_is_explained(monkeypatch):
     def none(stop):
         raise speech.SpeechError("No microphone found.")

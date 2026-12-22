@@ -261,7 +261,7 @@ class FakeListener:
 
     def __init__(self, on_level, on_text, on_done, on_error, languages, pause):
         self.on_level, self.on_text, self.on_done, self.on_error = on_level, on_text, on_done, on_error
-        self.languages, self.cancelled, self.finished = languages, False, False
+        self.languages, self.cancelled, self.finished, self.silent = languages, False, False, False
         FakeListener.made.append(self)
 
     def start(self):
@@ -300,6 +300,13 @@ def test_silence_closes_the_box(ui, pc, ears):  # noqa: F811
     listen(ui, pc)
     ears[0].on_done("")
     assert until(state(ui, "idle"))
+
+
+def test_a_muted_microphone_is_mentioned(ui, pc, ears):  # noqa: F811
+    listen(ui, pc)
+    ears[0].silent = True
+    ears[0].on_done("")
+    assert until(state(ui, "toast")) and "muted" in ui.island.text
 
 
 def test_escape_turns_the_microphone_off(ui, pc, ears):  # noqa: F811

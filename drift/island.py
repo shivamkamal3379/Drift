@@ -340,9 +340,12 @@ class Island(QWidget):
         self.edit.setText(text)
 
     def _heard_all(self, text: str) -> None:
+        silent = self._listener is not None and self._listener.silent
         self._stop_voice()
         if not text:
             self.close_input()
+            if silent and self.state == "idle":
+                self.set_state("toast", "No sound from the microphone. Is it muted?", hold=6)
             return
         self.edit.setText(text)
         if self.ui.cfg.voice_autosend:
