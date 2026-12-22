@@ -6,7 +6,7 @@ import threading
 import time
 
 from .config import WORK_DIR, Config
-from .prompts import SYSTEM_PROMPT
+from .prompts import system_prompt
 from .providers import BrainError, Session, make_session  # noqa: F401  (re-export)
 
 log = logging.getLogger("drift.brain")
@@ -29,7 +29,10 @@ class Brain:
 
     def _key(self):
         c = self.cfg
-        return (c.provider, c.model, c.effort, c.claude_path, c.base_url)
+        return (c.provider, c.model, c.effort, c.claude_path, c.base_url, c.reply_language)
+
+    def _new(self) -> Session:
+        return make_session(self.cfg, system_prompt(self.cfg.reply_language), WORK_DIR)
 
     def prewarm(self) -> None:
         """Start the slow Claude CLI ahead of time; API providers need no warm-up."""
@@ -45,7 +48,7 @@ class Brain:
                 if self._spare:
                     self._spare.kill()
                 try:
-                    self._spare = make_session(self.cfg, SYSTEM_PROMPT, WORK_DIR)
+                    self._spare = self._new()
                     self._spare_key = self._key()
                 except Exception as e:
                     log.warning("prewarm failed: %s", e)
@@ -59,11 +62,11 @@ class Brain:
             return s
         if s:
             s.kill()
-        return make_session(self.cfg, SYSTEM_PROMPT, WORK_DIR)
+        return self._new()
 
     def fresh(self) -> Session:
         """A brand new session, for picking up a task after the old one died."""
-        return make_session(self.cfg, SYSTEM_PROMPT, WORK_DIR)
+        return self._new()
 
     def shutdown(self) -> None:
         with self._lock:

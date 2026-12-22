@@ -37,6 +37,7 @@ class Config:
     voice_pause: float = 0.8            # silence after a finished sentence before it is sent
     voice_engine: str = "local"         # local = Whisper on this PC | windows = Win+H voice typing
     voice_languages: str = ""           # e.g. "en, hi"; empty = detect any language
+    reply_language: str = "English"     # what Drift answers in, whatever you speak; empty = your language
     typing_delay_ms: int = 12
     settle_max: float = 1.6             # longest wait for the screen to stop changing after a step
     claude_path: str = ""               # empty = find `claude` on PATH

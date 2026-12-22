@@ -14,7 +14,7 @@ from collections import deque
 from . import apps, instant, screen, winput
 from .brain import Brain, BrainError
 from .config import Config, append_history
-from .prompts import DRY_RUN_NOTE, GUIDE_NOTE
+from .prompts import DRY_RUN_NOTE, GUIDE_NOTE, reply_rule
 
 log = logging.getLogger("drift.agent")
 
@@ -323,7 +323,7 @@ class Agent:
             lines = []
             if step == 1:
                 lines += self._context_lines()
-                lines += [f"User request: {task}", f"Mode: {mode}"]
+                lines += [f"User request: {task}", f"Mode: {mode}", reply_rule(self.cfg.reply_language)]
                 if mode == "guide":
                     lines.append(GUIDE_NOTE)
                 elif mode == "dry-run":

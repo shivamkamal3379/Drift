@@ -320,3 +320,14 @@ def test_an_old_spare_session_is_replaced_before_it_is_needed(monkeypatch):
     b._spare_key = b._key()
     b.prewarm()
     assert made.wait(3) and b.take() is not old and old.killed
+
+
+def test_drift_answers_in_english_whatever_is_spoken():
+    from drift.brain import Brain
+    from drift.config import Config
+    from drift.prompts import reply_rule, system_prompt
+    assert Config().reply_language == "English"
+    assert "in English, whatever language the user speaks" in system_prompt("English")
+    assert "language the user used" in reply_rule(" ") and "Spanish" in reply_rule("Spanish")
+    a, b = Brain(Config()), Brain(Config(reply_language="Spanish"))
+    assert a._key() != b._key(), "a warm session with the old language must not be reused"

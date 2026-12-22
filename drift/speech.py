@@ -237,7 +237,7 @@ class Whisper:
                 lang = pool[int(np.argmax(logits[pool]))]
             logits, past = self._step([self.sot, lang, self.task, self.plain], hidden, past, False)
             tokens: list[int] = []
-            limit = 24 + int(len(audio) / RATE * 12)       # speech is slower than this; stops runaway repetition
+            limit = 24 + int(len(audio) / RATE * 20)       # stops runaway repetition; Hindi letters take many tokens
             while len(tokens) < min(limit, 220):
                 if cancelled and cancelled():
                     break

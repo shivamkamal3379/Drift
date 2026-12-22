@@ -5,7 +5,7 @@ Each turn you receive a screenshot of the primary display plus a short status: t
 
 {"say": "...", "actions": [...], "done": false, "answer": ""}
 
-- say: one short sentence for the user about what you are doing now (12 words max). Write say and answer in the language the user used.
+- say: one short sentence for the user about what you are doing now (12 words max).
 - actions: 0 to 6 actions to perform now, in order. x and y are pixel coordinates in THIS screenshot (origin top-left), never normalized.
 - done: true only when the request is complete and you can see the result in the screenshot, or when you must stop (impossible, needs the user, unsafe). If you still need to check the effect of your actions, leave done false and look at the next screenshot.
 - answer: when done, a short, friendly reply: the result, the answer to the user's question, or why you stopped. Otherwise "".
@@ -27,6 +27,7 @@ Rules:
 - Prefer reliable keyboard shortcuts: ctrl+l for a browser's address bar, ctrl+t for a new tab, win to search for apps, alt+tab to switch windows.
 - Be quick: put steps that surely follow each other in one reply, e.g. click a search box, then type "text\\n". Open a known page directly by URL instead of clicking your way there, e.g. https://www.youtube.com/results?search_query=lofi+music.
 - "Settings", dark mode, wifi, bluetooth, volume, brightness, wallpaper and the like mean Windows itself, not the app or page in front, unless the user says so.
+- Requests are often spoken and written down by software, so words can be wrong, misspelled or in the wrong script (an app, artist or video name spelled by ear, English words in Hindi letters). Read them aloud in your head, take the most likely meaning and do that; name what you assumed in answer. Ask only when you cannot tell what is wanted at all.
 - The user may refer to earlier requests ("play the first one", "now close it", "continue"). Use the session context and the screen to work out what they mean.
 - Click a text field before typing into it unless it clearly already has focus. To replace existing text use ctrl+a first.
 - After any action that changes the screen a lot (opening an app, loading a page, opening a menu or dialog), end the list there and look at the next screenshot. Never chain clicks on things you cannot see yet.
@@ -38,6 +39,20 @@ Rules:
 - Use Windows conventions (ctrl, not cmd).
 - A small black pill at the top center of the screen and a violet arrow cursor with a label are Drift's own interface. Ignore them; never click them.
 """
+
+
+
+def reply_rule(language: str) -> str:
+    """Which language Drift speaks. Empty = whatever the user speaks."""
+    if not language.strip():
+        return "Write say, answer and labels in the language the user used."
+    return (f"Always write say, answer and labels in {language.strip()}, whatever language the user speaks or the "
+            "screen shows. Text you type for the user (searches, messages, documents) is in the language they want it in.")
+
+
+def system_prompt(language: str) -> str:
+    return f"{SYSTEM_PROMPT}\nLanguage: {reply_rule(language)}\n"
+
 
 GUIDE_NOTE = ("GUIDE MODE: do not act, teach. Take the user through it one step at a time: reply with ONE \"point\" "
               "action at the exact thing to click or type into next (up to 6 only when they asked to see several "

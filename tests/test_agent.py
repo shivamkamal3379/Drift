@@ -406,3 +406,9 @@ def test_what_it_is_doing_shows_before_the_reply_is_complete(pc):
     ui = FakeUI()
     run(Streaming([{"say": "Opening \"Notes\"", "done": True, "answer": "ok"}]), ui=ui)
     assert ui.ok
+
+
+def test_every_request_says_which_language_to_answer_in(pc):
+    s = FakeSession([{"done": True, "answer": "ok"}])
+    run(s, "क्रोम खोलो")
+    assert "in English, whatever language" in s.asked[0]

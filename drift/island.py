@@ -1104,6 +1104,9 @@ class SettingsDialog(QDialog):
         self.languages.setPlaceholderText("detect any language")
         form.addRow("I speak", self.languages)
         hint("Codes like en, hi. Naming your languages makes recognition more reliable.")
+        self.reply_language = QLineEdit(cfg.reply_language)
+        self.reply_language.setPlaceholderText("the language I speak")
+        form.addRow("Drift answers in", self.reply_language)
         self.confirm = QCheckBox("Ask before risky actions (send, delete, pay…)")
         self.confirm.setChecked(cfg.confirm_risky)
         form.addRow("", self.confirm)
@@ -1176,6 +1179,7 @@ class SettingsDialog(QDialog):
         cfg.voice_autosend = self.autosend.isChecked()
         cfg.voice_engine = "windows" if self.engine.currentIndex() else "local"
         cfg.voice_languages = self.languages.text().strip()
+        cfg.reply_language = self.reply_language.text().strip()
         cfg.confirm_risky = self.confirm.isChecked()
         cfg.instant_commands = self.instant.isChecked()
         cfg.max_steps = self.steps.value()

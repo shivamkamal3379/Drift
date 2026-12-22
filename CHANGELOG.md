@@ -7,6 +7,9 @@
 - Your words appear in the island while you speak, and the waveform follows your real voice.
 - The orb keeps moving gently at rest, and the island is slimmer while it works.
 
+- Drift answers in English whatever language you speak. Settings > "Drift answers in" changes that; empty means your own language.
+- Misheard words no longer stop it: it takes the most likely meaning and tells you what it assumed.
+
 **Faster**
 - The request starts about a second sooner after you stop talking.
 - Pages and apps are waited for by watching the screen, instead of fixed waits and extra "still loading" steps.
