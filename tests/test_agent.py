@@ -412,3 +412,16 @@ def test_every_request_says_which_language_to_answer_in(pc):
     s = FakeSession([{"done": True, "answer": "ok"}])
     run(s, "क्रोम खोलो")
     assert "in English, whatever language" in s.asked[0]
+
+
+def test_a_spoken_request_shows_what_was_heard_before_something_risky(pc):
+    ui = FakeUI(allow=False)
+    a = Agent(Config(instant_commands=False), FakeBrain(FakeSession([{"actions": [click(label="Delete button")]}])), ui)
+    a.start("Gleed this picture.", "drive", spoken=True)
+    assert ui.done.wait(10) and "I heard: “Gleed this picture.”" in ui.asked[0] and pc.did == []
+
+
+def test_only_overheard_requests_may_be_ignored(pc):
+    s = FakeSession([{"ignore": True, "done": True, "answer": "fine"}])
+    _, ui = run(s)
+    assert ui.answer == "fine" and "always on" not in s.asked[0]

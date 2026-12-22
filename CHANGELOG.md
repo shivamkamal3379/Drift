@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0
+
+**New**
+- Click once and keep talking: the microphone stays on after each request until you click the island again (or press Ctrl+Shift+Space, or say "stop listening"). The island shows a small waveform the whole time.
+- Talk while it works: "also do this" is added to the task, "stop" stops it at once.
+- Talk that isn't meant for Drift is ignored and not kept in the history.
+- Settings > "Keep listening after each request" turns this off.
+
+**Safer**
+- When a word is unclear and might mean delete, send or buy, Drift asks what you meant instead of guessing. Approval prompts show what it heard.
+- A voice can decline an approval, but only a click or Enter allows one.
+- The microphone goes off when you lock the PC.
+
 ## 0.3.0
 
 **New**

@@ -24,6 +24,7 @@ SCALE = 2
 STATES = [
     ("At rest", "idle", "", ""),
     ("Listening", "listen", "", ""),
+    ("Live", "live", "", ""),
     ("Working", "work", "Searching YouTube for lo-fi beats", ""),
     ("Asking first", "confirm", "Allow this? type “On my way, see you at 7” and press Enter", ""),
     ("Done", "answer", "Playing “lofi hip hop radio”, the first result on YouTube.", "✓"),
@@ -35,6 +36,7 @@ def main() -> None:
     ui = UI(Config(), app)
     isl = ui.island
     isl._mouse.stop()
+    isl._begin_voice = lambda *a: None               # no microphone is opened, only drawn
     ui._fg_timer.stop()
 
     def wait(secs):
@@ -45,8 +47,9 @@ def main() -> None:
     shots = []
     for title, state, text, icon in STATES:
         isl.step = 2 if state == "work" else 0
+        isl.live = state in ("live", "work", "answer")
         isl.set_state(state, text, icon=icon)
-        isl._voice["on"] = state == "listen"         # draws the waveform; no microphone is opened
+        isl._voice["on"] = state == "listen"
         wait(1.1)
         h = int(isl.rect_.height()) + 26
         img = QImage(isl.W * SCALE, h * SCALE, QImage.Format.Format_ARGB32_Premultiplied)

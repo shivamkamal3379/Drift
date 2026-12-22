@@ -347,16 +347,18 @@ def record(stop: threading.Event):
                                "and that no other app is using it alone.")
     size, headers = ctypes.sizeof(_WAVEHDR), []
     try:
-        for _ in range(10):
+        for _ in range(25):                  # one second, so nothing is lost while we are busy
             buf = ctypes.create_string_buffer(CHUNK * 2)
             h = _WAVEHDR(ctypes.cast(buf, ctypes.c_void_p), CHUNK * 2)
             winmm.waveInPrepareHeader(handle, ctypes.byref(h), size)
             winmm.waveInAddBuffer(handle, ctypes.byref(h), size)
             headers.append((h, buf))
         winmm.waveInStart(handle)
-        i = 0
+        i, last = 0, time.monotonic()
         while not stop.is_set():
             _kernel32.WaitForSingleObject(event, 100)
+            if time.monotonic() - last > 3:             # unplugged, or gone after sleep
+                raise SpeechError("The microphone stopped working. Click me to try again.")
             while not stop.is_set() and headers[i][0].dwFlags & 1:         # WHDR_DONE
                 h, buf = headers[i]
                 data = buf.raw[:h.dwBytesRecorded]
@@ -364,6 +366,7 @@ def record(stop: threading.Event):
                 winmm.waveInAddBuffer(handle, ctypes.byref(h), size)
                 i = (i + 1) % len(headers)
                 yield data
+                last = time.monotonic()
     finally:
         winmm.waveInReset(handle)
         for h, _ in headers:
@@ -375,9 +378,13 @@ def record(stop: threading.Event):
 _NOISE = re.compile(r"^[\s\W]*$|^\W*(?:thank you|thanks for watching|you|bye|music|applause)\W*$|^[\[(].*[\])]$", re.I)
 
 
+# "for the music, for the music, for the music, ...": Whisper stuck on a sound that isn't speech
+_LOOP = re.compile(r"^\W*(\w+(?:\W+\w+){1,7}?)(?:\W+\1){3,}\b", re.I)
+
+
 def is_noise(text: str) -> bool:
     """What Whisper writes when nobody said anything."""
-    return bool(_NOISE.match(text))
+    return bool(_NOISE.match(text) or _LOOP.match(text))
 
 
 # ---------------------------------------------------------------- listening
@@ -420,21 +427,29 @@ def pause_needed(text: str, base: float) -> float:
 
 
 class Listener:
-    """Hears one request. Callbacks come from background threads:
+    """Hears one request, or with `keep` one after another until cancelled. Callbacks come from background threads:
 
-    on_level(0..1), on_text(text so far), on_done(text, "" if nothing was said), on_error(message)."""
+    on_level(0..1), on_text(text so far), on_done(text), on_error(message).
+    on_done("") means nothing was said; with `keep` it isn't called for that."""
 
     PEEK = 0.3               # seconds of silence before we already start recognizing
     LIVE = 1.4               # how often the text is refreshed while the user keeps talking
     NOTHING = 12.0           # give up when nobody speaks
     LONGEST = 24.0           # Whisper takes 30 s at most, so longer speech is written down piece by piece
+    BREATHLESS = 40.0        # nobody talks this long without a breath: it is music or a machine
 
-    def __init__(self, on_level, on_text, on_done, on_error, languages=None, pause: float = 0.8, source=record):
+    def __init__(self, on_level, on_text, on_done, on_error, languages=None, pause: float = 0.8, source=record,
+                 keep: bool = False):
         self.on_level, self.on_text, self.on_done, self.on_error = on_level, on_text, on_done, on_error
-        self.languages, self.pause, self.source = languages, pause, source
+        self.languages, self.pause, self.source, self.keep = languages, pause, source, keep
         self._stop, self._finish = threading.Event(), threading.Event()
         self._cancelled = False
-        self.silent = False      # set at the end: the microphone gave no sound at all
+        self.peak = 0.0          # the loudest moment so far
+
+    @property
+    def silent(self) -> bool:
+        """The microphone has given no sound at all."""
+        return self.peak < MUTED
 
     def start(self) -> "Listener":
         threading.Thread(target=self._run, daemon=True, name="listener").start()
@@ -449,15 +464,24 @@ class Listener:
         self._finish.set()
 
     def _run(self) -> None:
+        pieces = self.source(self._stop)
         try:
-            text = self._listen()
-            if not self._cancelled:
-                self.on_done(text)
+            ear, more = Ear(), True
+            while more:
+                self._finish.clear()
+                text, more = self._listen(pieces, ear)
+                if self._cancelled:
+                    return
+                if text or not self.keep:
+                    self.on_done(text)
+                more = more and self.keep
         except Exception as e:
             if not self._cancelled:
                 if not isinstance(e, SpeechError):
                     log.exception("listening failed")
                 self.on_error(str(e) or "Listening failed.")
+        finally:
+            pieces.close()                                   # turns the microphone off
 
     def _recognize(self, sound: bytes, drop: threading.Event | None = None) -> str:
         w = whisper()
@@ -465,18 +489,19 @@ class Listener:
                                   cancelled=lambda: self._cancelled or bool(drop and drop.is_set()))
         return "" if is_noise(text) else text
 
-    def _listen(self) -> str:
-        ear, sound, written = Ear(), bytearray(), ""
+    def _listen(self, pieces, ear: Ear) -> tuple[str, bool]:
+        """-> (one request, whether there is more sound to come)"""
+        sound, written, more = bytearray(), "", True
         second = RATE * 2
         begin = last_voice = 0             # byte positions: where the current piece starts, where speech ended
-        spoke, peak = False, 0.0
+        spoke, breath = False, 0           # breath: where the last short silence was
         job, job_end, heard, heard_end = None, 0, "", -1     # heard = text of sound[begin:heard_end]
         drop = threading.Event()           # set: the running preview is out of date, stop it
         with ThreadPoolExecutor(1) as pool:
             pool.submit(_quietly, whisper)                   # load while the user starts talking
-            for data in self.source(self._stop):
+            for data in pieces:
                 level = loudness(data)
-                peak = max(peak, level)
+                self.peak = max(self.peak, level)
                 self.on_level(min(1.0, level * 9))
                 sound += data
                 now = len(sound)
@@ -491,15 +516,28 @@ class Listener:
                         if heard:
                             self.on_text(f"{written} {heard}".strip())
                 quiet = (now - last_voice) / second
+                if quiet >= self.PEEK:
+                    breath = now
                 if self._finish.is_set() or (spoke and quiet > 4):
                     break
                 if not spoke:
-                    if now / second > self.NOTHING:
+                    if (written and quiet >= self.pause) or (not self.keep and now / second > self.NOTHING):
                         break
+                    if self.keep and not written and now > 8 * second:      # only the last second still matters
+                        del sound[:-second]
+                        last_voice, breath, heard_end = 0, len(sound), -1
                     continue
+                if (now - breath) / second > self.BREATHLESS:
+                    ear.floor = max(ear.floor, level)        # from now on only something louder counts
+                    drop.set()
+                    self.on_text("")
+                    if self.keep:
+                        return "", True
+                    break
                 complete = heard_end >= last_voice
                 if complete and not heard and not job:       # a cough or a door
                     spoke, heard_end = False, -1
+                    self.on_text(written)
                     continue
                 if complete and quiet >= pause_needed(heard, self.pause):
                     break
@@ -513,14 +551,15 @@ class Listener:
                                 or (quiet < self.PEEK and (now - max(heard_end, begin)) / second > self.LIVE)):
                     drop = threading.Event()
                     job, job_end = pool.submit(self._recognize, bytes(sound[begin:now]), drop), now
+            else:
+                more = False
             if self._cancelled:
-                return ""
+                return "", False
             if spoke and heard_end < last_voice:             # asked to finish before we knew all of it
                 if job and job_end >= last_voice and not drop.is_set():
                     heard = job.result()
                 else:
                     drop.set()
                     heard = self._recognize(bytes(sound[begin:]))
-        self.silent = peak < MUTED
-        log.info("heard %.1fs, noise %.4f, peak %.3f", len(sound) / second, ear.floor, peak)
-        return f"{written} {heard}".strip()
+        log.info("heard %.1fs, noise %.4f, peak %.3f", len(sound) / second, ear.floor, self.peak)
+        return f"{written} {heard}".strip(), more

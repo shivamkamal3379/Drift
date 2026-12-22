@@ -69,6 +69,8 @@ Both windows redraw only the area that changed and run their 60 fps timer only w
 - Recognition starts after 0.3 s of silence, before it is certain that the user is done. If they go on, the result is only a preview.
 - A closed sentence is sent after `voice_pause` (0.8 s); after "open Chrome and" it waits twice as long.
 
+**Live listening.** With `keep`, one `Listener` runs on from request to request with the microphone open; the island is then in the state `live` instead of `idle`, and `_said()` decides what happens with each sentence. At rest it starts a task, marked as overheard, so the model may answer `{"ignore": true}`. During a task it goes to `Agent.add()`, which the model sees at its next step without the current one being broken off; "stop" acts at once. Sound that goes on for 40 s without a breath is treated as music and becomes background noise.
+
 The model is downloaded once to `~/.drift/models` from a fixed revision and checked against SHA-256 sums. It loads when the mouse reaches the island and is unloaded after 10 quiet minutes.
 
 ## Stopping

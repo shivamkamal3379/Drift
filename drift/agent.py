@@ -14,7 +14,7 @@ from collections import deque
 from . import apps, instant, screen, winput
 from .brain import Brain, BrainError
 from .config import Config, append_history
-from .prompts import DRY_RUN_NOTE, GUIDE_NOTE, reply_rule
+from .prompts import ADDED_NOTE, DRY_RUN_NOTE, GUIDE_NOTE, OVERHEARD_NOTE, reply_rule
 
 log = logging.getLogger("drift.agent")
 
@@ -71,6 +71,10 @@ class Stopped(Exception):
     pass
 
 
+class NotForUs(Exception):
+    """The always-on microphone heard something that wasn't meant for Drift."""
+
+
 class Replan(Exception):
     """The user added an instruction: drop the queued actions and look again."""
 
@@ -90,6 +94,9 @@ class Agent:
         self._resume = threading.Event()  # cleared while the user is talking to us mid-task
         self._resume.set()
         self._steer: list[str] = []
+        self._added: list[str] = []       # said while we work; read at the next step, without breaking off this one
+        self._task = ""
+        self._spoken = self._heard = False       # see start()
         self._steps = 0
         self._stop_reason = "Stopped."
         self._user_enter = threading.Event()
@@ -101,6 +108,7 @@ class Agent:
     def request_stop(self, reason: str = "Stopped.") -> None:
         if self.busy:
             self._stop_reason = reason
+            self._added.clear()
             self.stop_event.set()
             self._resume.set()
             self.ui.cancel_confirm()
@@ -117,6 +125,15 @@ class Agent:
         if instruction.strip():
             self._steer.append(instruction.strip())
         self._resume.set()
+
+    def add(self, text: str) -> None:
+        """Something the user said while we work."""
+        self._added.append(text)
+
+    def take_added(self) -> str:
+        """What was said too late to be part of the last task."""
+        texts, self._added = self._added, []
+        return " ".join(texts)
 
     def on_user_key(self, vk: int) -> None:
         if vk == ENTER_VK:
@@ -205,10 +222,14 @@ class Agent:
             self.ui.status(say, working=True, step=self._steps)
 
     # ------------------------------------------------------------ entry
-    def start(self, task: str, mode: str) -> None:
+    def start(self, task: str, mode: str, spoken: bool = False, overheard: bool = False) -> None:
+        """`spoken`: written down from speech. `overheard`: picked up while the microphone is always on."""
         if self.busy:
             return
         self.busy = True
+        self._task = task
+        self._spoken, self._heard = spoken, overheard
+        self._added.clear()
         self.stop_event.clear()
         self.takeover.clear()
         self._resume.set()
@@ -220,7 +241,7 @@ class Agent:
 
     def _run(self, task: str, mode: str) -> None:
         started = time.time()
-        answer, ok = "", True
+        answer, ok, ignored = "", True, False
         try:
             self.ui.status("Starting…", working=True)
             # in guide mode the user wants to be shown how, so the model answers
@@ -231,6 +252,8 @@ class Agent:
                 answer = self._run_model(task, mode)
         except Stopped as e:
             answer, ok = str(e), False
+        except NotForUs:
+            ignored = True
         except Replan:       # only while an instant command runs: it is over in a blink
             answer = "Done."
         except BrainError as e:
@@ -248,9 +271,14 @@ class Agent:
             if session:
                 session.kill()
             answer = answer or ("Done." if ok else "Stopped.")
-            self._recent.append((time.time(), task, answer))
+            if not ignored:
+                self._recent.append((time.time(), task, answer))
             self.busy = False
             self.brain.prewarm()
+        if ignored:                       # someone else's words: keep no record of them
+            log.info("not meant for Drift, ignored")
+            self.ui.finish("", True)
+            return
         append_history({"time": started, "task": task, "mode": mode, "ok": ok, "steps": self._steps,
                         "answer": answer, "seconds": round(time.time() - started, 1),
                         "cost_usd_equiv": round(cost, 4)})
@@ -311,6 +339,11 @@ class Agent:
                 task = f"{task}\nThe user then added: {steered}"
                 results.append(f"The user interrupted with a new instruction. Follow it now: {steered}")
                 recent = []
+            added = self.take_added()
+            if added:
+                task = f"{task}\nHeard later, if meant for you: {added}"
+                results.append(ADDED_NOTE.format(added))
+                recent = []
             try:
                 self._check()
             except Replan:
@@ -328,6 +361,8 @@ class Agent:
                     lines.append(GUIDE_NOTE)
                 elif mode == "dry-run":
                     lines.append(DRY_RUN_NOTE)
+                if self._heard:
+                    lines.append(OVERHEARD_NOTE)
             else:
                 lines.append(f"Step {step} of at most {self.cfg.max_steps}. Results of your last actions:")
                 lines.extend(f"- {r}" for r in results or ["(none)"])
@@ -350,6 +385,8 @@ class Agent:
                 if plan is None:
                     results = ["Your reply was not valid JSON. Reply with exactly one JSON object."]
                     continue
+                if self._heard and step == 1 and plan.get("ignore") and not plan.get("actions"):
+                    raise NotForUs
                 say = str(plan.get("say") or "").strip()
                 if say:
                     journal.append(say)
@@ -482,7 +519,8 @@ class Agent:
             return ""                    # allowed a moment ago, but the screen had moved on
         self.executing = False
         window, spot = screen.foreground_window(), self._look_at_target(a, shot)
-        ok = self.ui.confirm(f"Allow this? {what}")
+        heard = f"\nI heard: “{self._task[:90]}”" if self._spoken else ""    # a misheard word shows here
+        ok = self.ui.confirm(f"Allow this? {what}{heard}")
         if self.stop_event.is_set():
             raise Stopped(self._stop_reason)
         if not ok:

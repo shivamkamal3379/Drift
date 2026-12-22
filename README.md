@@ -19,8 +19,8 @@ Desktop agents like OpenAI Skydive and [Freefall](https://github.com/walidboulan
 
 ## Features
 
-- **A Dynamic Island for Windows.** A small black pill at the top of the screen morphs with spring animations into a listening bar, a live status that hugs its text, a permission prompt and the final answer (with Copy). A companion cursor glides to each spot before Drift acts. At rest its orb drifts gently at about 1.5% of one CPU core. The island lets clicks through around its edges, and steps aside for full-screen videos, games and slides.
-- **Click and talk.** One click and Drift listens. Your words appear in the island as you speak, and it starts when you stop talking. Speech is recognized **on your PC** with Whisper, in English, Hindi and many other languages: no Windows dictation window, no audio sent anywhere. It answers in English by default, whatever you speak (Settings > "Drift answers in"). **Ctrl+Space** types instead and **Ctrl+Shift+Space** talks from anywhere.
+- **A Dynamic Island for Windows.** A small black pill at the top of the screen morphs with spring animations into a listening bar, a live status that hugs its text, a permission prompt and the final answer (with Copy). A companion cursor glides to each spot before Drift acts. At rest it uses about 1.5% of one CPU core, and about 2% while it listens. The island lets clicks through around its edges, and steps aside for full-screen videos, games and slides.
+- **Click once, keep talking.** One click and Drift listens, request after request, until you click again. It also hears you while it works: "also do this", or "stop". Talk that isn't meant for it is ignored. Your words appear in the island as you speak, and it starts when you stop talking. Speech is recognized **on your PC** with Whisper, in English, Hindi and many other languages: no Windows dictation window, no audio sent anywhere. It answers in English by default, whatever you speak (Settings > "Drift answers in"). **Ctrl+Space** types instead and **Ctrl+Shift+Space** talks from anywhere.
 - **Change your mind mid-task.** Click the island while it works and say "no, the blue one". Drift holds still while you talk, drops what it had queued and follows the new instruction.
 - **Follow-ups just work.** "Search lo-fi on YouTube", then "play the second one": Drift remembers your last few requests for 15 minutes.
 - **Runs on your Claude Code login.** The default provider is the `claude` CLI, so your Claude subscription powers it and there is no key to manage. A warm Claude process starts before you finish typing.
@@ -154,6 +154,7 @@ Each step sends one screenshot, resized to fit the model's limits so its pixel c
 - Screenshots of your **primary display** go to the model provider you choose, only while a task runs. With Ollama or LM Studio nothing leaves your PC.
 - For follow-ups, the text of your last few requests and answers (up to 15 minutes old) goes along with a new one.
 - Your voice is turned into text on your PC and never saved or sent. Only the text goes to the model.
+- While Drift keeps listening, it may pick up other people, a call or a video. Their words are turned into text too, and sent to your model with a screenshot to find out whether they are a request; if not, nothing is done or kept in the history. Click the island to turn the microphone off, or turn "Keep listening" off in Settings. It also goes off when you lock the PC.
 - No telemetry. History (`%USERPROFILE%\.drift\history.jsonl`) and the log stay on your machine.
 - Drift's own windows never appear in the screenshots.
 

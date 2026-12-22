@@ -55,7 +55,7 @@ def test_a_pause_inside_a_sentence_does_not_cut_it(monkeypatch):
 def test_a_cough_is_not_a_request(monkeypatch):
     monkeypatch.setattr(Listener, "NOTHING", 5)
     text, seen = listen(monkeypatch, lambda s: "", tone(0.2))
-    assert text == "" and seen == []
+    assert text == "" and not any(seen)
 
 
 def test_long_speech_is_written_piece_by_piece(monkeypatch):
@@ -79,6 +79,8 @@ def test_a_muted_microphone_is_noticed(monkeypatch, amp, silent):
 
 
 def test_no_microphone_is_explained(monkeypatch):
+    monkeypatch.setattr(speech, "whisper", lambda: None)
+
     def none(stop):
         raise speech.SpeechError("No microphone found.")
         yield
@@ -119,3 +121,41 @@ def test_a_broken_download_is_not_kept(monkeypatch, tmp_path):
     with pytest.raises(speech.SpeechError):
         speech.download()
     assert not speech.installed() and list(tmp_path.iterdir()) == []
+
+
+def keep_listening(monkeypatch, texts, *parts, want=1, secs=10, **kw):
+    monkeypatch.setattr(speech, "whisper", lambda: None)
+    monkeypatch.setattr(Listener, "_recognize", lambda self, sound, drop=None: texts(len(sound) / RATE / 2))
+    out, enough, errors = [], threading.Event(), []
+    lis = Listener(lambda v: None, lambda t: None, lambda t: (out.append(t), len(out) >= want and enough.set()),
+                   errors.append, source=source(*parts), keep=True, **kw).start()
+    enough.wait(secs)
+    lis.cancel()
+    return out, errors
+
+
+def quiet(seconds):
+    return bytes(int(seconds * RATE) * 2)
+
+
+def test_live_listening_hears_one_request_after_another(monkeypatch):
+    out, errors = keep_listening(monkeypatch, lambda s: "One." if s < 1.6 else "Two.",
+                                 tone(0.8), quiet(12), tone(2.5), quiet(3), want=2)
+    assert out == ["One.", "Two."] and not errors, "a long silence in between ends nothing"
+
+
+def test_live_listening_says_nothing_about_silence(monkeypatch):
+    out, errors = keep_listening(monkeypatch, lambda s: "", quiet(20), tone(0.2), quiet(20), secs=2)
+    assert out == [] and errors == []
+
+
+def test_music_without_a_pause_is_not_a_request(monkeypatch):
+    monkeypatch.setattr(Listener, "BREATHLESS", 3)
+    out, errors = keep_listening(monkeypatch, lambda s: "la la la", tone(20), secs=3)
+    assert out == [] and errors == []
+
+
+@pytest.mark.parametrize("text,noise", [("For the music, " * 13, True), ("Open Chrome and open Word and open Paint", False),
+                                        ("Stop stop stop stop stop", False), ("Go to the next one, go to the next one.", False)])
+def test_whisper_going_round_in_circles_is_dropped(text, noise):
+    assert speech.is_noise(text) is noise

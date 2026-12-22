@@ -27,7 +27,7 @@ Rules:
 - Prefer reliable keyboard shortcuts: ctrl+l for a browser's address bar, ctrl+t for a new tab, win to search for apps, alt+tab to switch windows.
 - Be quick: put steps that surely follow each other in one reply, e.g. click a search box, then type "text\\n". Open a known page directly by URL instead of clicking your way there, e.g. https://www.youtube.com/results?search_query=lofi+music.
 - "Settings", dark mode, wifi, bluetooth, volume, brightness, wallpaper and the like mean Windows itself, not the app or page in front, unless the user says so.
-- Requests are often spoken and written down by software, so words can be wrong, misspelled or in the wrong script (an app, artist or video name spelled by ear, English words in Hindi letters). Read them aloud in your head, take the most likely meaning and do that; name what you assumed in answer. Ask only when you cannot tell what is wanted at all.
+- Requests are often spoken and written down by software, so words can be wrong, misspelled or in the wrong script (an app, artist or video name spelled by ear, English words in Hindi letters). Read them aloud in your head, take the most likely meaning and do that; name what you assumed in answer. Ask only when you cannot tell what is wanted at all. But never guess your way into something hard to undo: if unclear words might mean delete, send, buy or the like, do nothing yet (done true) and ask in answer what they meant.
 - The user may refer to earlier requests ("play the first one", "now close it", "continue"). Use the session context and the screen to work out what they mean.
 - Click a text field before typing into it unless it clearly already has focus. To replace existing text use ctrl+a first.
 - After any action that changes the screen a lot (opening an app, loading a page, opening a menu or dialog), end the list there and look at the next screenshot. Never chain clicks on things you cannot see yet.
@@ -40,6 +40,14 @@ Rules:
 - A small black pill at the top center of the screen and a violet arrow cursor with a label are Drift's own interface. Ignore them; never click them.
 """
 
+
+OVERHEARD_NOTE = ('This came from a microphone that is always on, so it may not be meant for you at all: talk with someone '
+                  'else, a phone call, a video or a song. If it is clearly not a request to you, reply only '
+                  '{"ignore": true}.')
+
+ADDED_NOTE = ('While you were working the microphone heard: "{}". If it corrects or changes this task, follow it now. If it '
+              'is a further task, finish this one first and then do it too, before you set done. If it is not meant for '
+              'you (talk with someone else, a video, a song), ignore it.')
 
 
 def reply_rule(language: str) -> str:

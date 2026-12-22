@@ -34,6 +34,7 @@ class Config:
     voice_hotkey: str = "ctrl+shift+space"
     click_to_talk: bool = True          # clicking the island starts dictation
     voice_autosend: bool = True
+    voice_live: bool = True             # one click listens on, request after request, until the next click
     voice_pause: float = 0.8            # silence after a finished sentence before it is sent
     voice_engine: str = "local"         # local = Whisper on this PC | windows = Win+H voice typing
     voice_languages: str = ""           # e.g. "en, hi"; empty = detect any language

@@ -83,6 +83,18 @@ class _Bridge(QObject):
 
 # ====================================================================== island
 
+# What the always-on microphone picks up that needs no model. Compared without punctuation, in lower case.
+_STOP = re.compile(r"(?:(?:hey|ok|okay|please|drift|no|wait) )*(?:stop|cancel|abort|never ?mind)(?: (?:stop|it|that|this|now|drift|please))*")
+_NO = re.compile(r"(?:no|nope|don'?t|do not|deny|decline)(?: (?:no|don'?t|do it|do that|thanks|please|drift))*")
+_MIC_OFF = re.compile(r"(?:(?:ok|okay|please|drift) )*(?:stop listening|go to sleep|(?:turn|switch) off (?:the |your )?mic(?:rophone)?"
+                      r"|(?:(?:turn|switch) )?(?:the |your )?mic(?:rophone)? off)(?: (?:now|please|drift))*")
+_CHATTER = re.compile(r"(?:(?:ok|okay|yes|yeah|yep|no|nope|thanks|thank you|so much|very much|h+m+|m+|u+h+|u+m+|oh|ah|wow|great|nice|cool|"
+                      r"good|perfect|alright|all right|right|hello|hi|hey|bye|so|well|and|the|a) ?)+")
+
+
+LIVE_BOX_SECONDS = 10         # the box closes when nothing is said for this long; the microphone stays on
+
+
 class Island(QWidget):
     """The black pill at the top of the screen. It morphs between states."""
 
@@ -154,6 +166,8 @@ class Island(QWidget):
         self._listener = None             # hears the user when the voice engine is our own
         self._level = 0.0                 # how loud it is right now, 0..1
         self._voice_id = 0        # each time we listen; a late timer of an earlier one does nothing
+        self.live = False         # the microphone stays on from one request to the next
+        self._overheard = ""      # what is being said while an answer or a question is on the island
         self._pending: tuple[str, bool] | None = None      # a result that came while the user was typing
         self._had_focus = False
         self._confirm_done = None
@@ -177,14 +191,21 @@ class Island(QWidget):
             self._tick.start()
 
     def _breathe(self) -> None:
-        if self.state == "idle" and self.isVisible() and not self._tick.isActive():
-            r = self.rect_
+        if not self.isVisible() or self._tick.isActive():
+            return
+        r = self.rect_
+        if self.state == "idle":
             self.update(QRectF(r.left(), r.top(), 40, r.height()).toAlignedRect())
+        elif self.live and self._level > 0.04:
+            self._wake()
+        elif self.live:                                         # the little waveform, wherever it is now
+            self.update(QRectF(r.left(), max(r.top(), r.bottom() - 40), 56, min(40, r.height())).toAlignedRect())
 
     def _on_tick(self) -> None:
         self._refresh()
         now = time.monotonic()
         moving = (self.state in ("listen", "type", "work", "toast") or self.hover or now - self.t0 < 1.0
+                  or (self.live and self._level > 0.04) or (self.state == "live" and self.text)
                   or self._anim.state() == QVariantAnimation.State.Running
                   or self._fade.state() == QVariantAnimation.State.Running or now - self._copied < 1.6)
         if not moving:
@@ -193,6 +214,11 @@ class Island(QWidget):
     def _size_for(self, state: str) -> tuple[float, float]:
         if state == "idle":
             return (212, 38) if self.hover else (96, 28)
+        if state == "live":
+            if self.text:
+                text_w = QFontMetricsF(_font(11, QFont.Weight.Medium)).horizontalAdvance(self.text)
+                return max(180, min(640, text_w + 74)), 38
+            return (244, 38) if self.hover else (96, 28)
         if state in ("listen", "type"):
             return 600, 58
         if state == "work":
@@ -246,7 +272,9 @@ class Island(QWidget):
             self.edit.setGeometry(int(r.left() + 52), int(r.center().y() - 16), int(max(40, r.width() - 52 - 150)), 32)
 
     def _collapse(self) -> None:
-        if self.hover:                       # someone is reading: wait until they move away
+        if self.state == "listen":           # nothing said for a while: listen on without the box
+            self.close_input(end=False)
+        elif self.hover:                     # someone is reading: wait until they move away
             self._collapse_timer.start(1500)
         else:
             self.set_state("idle")
@@ -255,10 +283,12 @@ class Island(QWidget):
     def set_state(self, state: str, text: str = "", sub: str = "", icon: str = "", hold: float = 0) -> None:
         if self.state == "confirm" and state != "confirm" and self._confirm_done:
             self._finish_confirm(False)
+        if state == "idle" and self.live:
+            state = "live"
         prev = self.state
         self.state, self.text, self.sub, self.icon = state, text, sub, icon
         self.t0 = time.monotonic()
-        self._old_text = ""
+        self._old_text = self._overheard = ""
         self._collapse_timer.stop()
         if state != "idle" and not self.isVisible():
             self.show()                      # hidden while something was full screen
@@ -273,6 +303,8 @@ class Island(QWidget):
         if prev != state or state in ("answer", "confirm", "toast"):
             self._morph()
         self._wake()
+        if self.live and not self._listener and state not in ("listen", "type"):
+            self._begin_voice()              # off only while the user types
 
     def set_text(self, text: str) -> None:
         """Change the working text in place: the old line slides out, the pill resizes to fit."""
@@ -301,7 +333,11 @@ class Island(QWidget):
         if fg and not win32ui.same_process(fg):
             self.ui.prev_fg = fg
         self._pending, self._had_focus = None, False
-        self.set_state("listen" if voice else "type")
+        if voice:
+            self.live = self._can_live()
+        else:
+            self._stop_voice()
+        self.set_state("listen" if voice else "type", hold=LIVE_BOX_SECONDS if voice and self.live else 0)
         self.edit.clear()
         self._recall = self.ui.recent_tasks()
         self._recall_i = len(self._recall)
@@ -310,8 +346,53 @@ class Island(QWidget):
         self.edit.setFocus()
         if self.ui.brain:
             self.ui.brain.prewarm()
-        if voice:
+        if voice and not self._listener:
             self._begin_voice()
+
+    # ---------------------------------------------------------------- live listening
+    def _can_live(self) -> bool:
+        cfg = self.ui.cfg
+        return cfg.voice_live and cfg.voice_autosend and cfg.voice_engine != "windows"
+
+    def end_live(self) -> None:
+        """The click that turns the microphone off again. A running task goes on."""
+        if self.state == "listen":
+            self.close_input()
+            return
+        self.live = False
+        self._stop_voice()
+        if self.state == "live":
+            self.set_state("idle")
+        elif self.state == "work":
+            self.set_text(self.ui.last_status or self.text)
+        self._wake()
+
+    def _said(self, text: str) -> None:
+        """One request heard in live mode."""
+        plain = " ".join(re.sub(r"[^\w\s']", " ", text).lower().split())
+        if self.state == "listen" and _MIC_OFF.fullmatch(plain):
+            self.end_live()
+        elif self.state == "listen" and self._busy() and _STOP.fullmatch(plain):
+            self.close_input(end=False)
+            self.ui.agent.request_stop("Stopped.")
+        elif self.state == "listen":
+            self._send(text, spoken=True)
+        elif self.state == "confirm":
+            if _NO.fullmatch(plain) or _STOP.fullmatch(plain):
+                self._finish_confirm(False)  # but a "yes" needs a click: it could be anyone's
+            self._overheard = ""
+        elif _MIC_OFF.fullmatch(plain):
+            self.end_live()
+        elif self._busy():
+            if _STOP.fullmatch(plain):
+                self.ui.agent.request_stop("Stopped.")
+            elif not _CHATTER.fullmatch(plain):
+                self.ui.agent.add(text)
+                self.set_text(f"Heard “{text}”")
+        elif _CHATTER.fullmatch(plain) and not (self.state == "answer" and "?" in self.text):
+            self._heard("")
+        else:
+            self._send(text, spoken=True, overheard=True)
 
     def _begin_voice(self, delay: int = 260) -> None:
         self._voice_id += 1
@@ -320,6 +401,7 @@ class Island(QWidget):
             return
         from . import speech
         if not speech.installed():
+            self.live = False
             self.type_by_hand()
             self.edit.setPlaceholderText("Getting voice ready, one time only… type here meanwhile")
             self.ui.get_voice()
@@ -331,30 +413,52 @@ class Island(QWidget):
             return lambda *a: self.ui.post(lambda: fn(*a) if n == self._voice_id and self._voice["on"] else None)
         languages = [c for c in re.split(r"[\s,]+", self.ui.cfg.voice_languages.lower()) if c]
         self._listener = speech.Listener(self._heard_level, mine(self._heard), mine(self._heard_all),
-                                         mine(self._voice_failed), languages, self.ui.cfg.voice_pause).start()
+                                         mine(self._voice_failed), languages, self.ui.cfg.voice_pause,
+                                         keep=self.live).start()
 
     def _heard_level(self, level: float) -> None:
         self._level += (level - self._level) * (0.6 if level > self._level else 0.25)
 
     def _heard(self, text: str) -> None:
-        self.edit.setText(text)
+        if text and self.ui.brain:
+            self.ui.brain.prewarm()          # after a long silence the model may need waking
+        if self.state in ("listen", "type"):
+            self.edit.setText(text)
+            if self.live:
+                self._collapse_timer.stop() if text else self._collapse_timer.start(LIVE_BOX_SECONDS * 1000)
+        elif self.state == "live":
+            self.set_text(text)
+        elif self.state == "work":
+            self.set_text(f"“{text}”" if text else self.ui.last_status or self.text)
+        else:
+            self._overheard = text
+            self._wake()
 
     def _heard_all(self, text: str) -> None:
+        if self.live:
+            self._said(text)
+            return
         silent = self._listener is not None and self._listener.silent
         self._stop_voice()
         if not text:
             self.close_input()
             if silent and self.state == "idle":
-                self.set_state("toast", "No sound from the microphone. Is it muted?", hold=6)
+                self.set_state("toast", "I heard nothing. If you did speak, check that the microphone isn't muted.", hold=6)
             return
         self.edit.setText(text)
         if self.ui.cfg.voice_autosend:
-            self._submit()
+            self._send(text, spoken=True)
         else:
             self.type_by_hand()
 
     def _voice_failed(self, message: str) -> None:
         log.warning("voice: %s", message)
+        self.live = False
+        if self.state != "listen":           # it broke while listening on without the box
+            self._stop_voice()
+            if self.state == "live":
+                self.set_state("toast", message, hold=8)
+            return
         self.type_by_hand()
         self.edit.setPlaceholderText(message if len(message) < 60 else message.split(". ")[0])
         self.edit.setToolTip(message)
@@ -362,6 +466,7 @@ class Island(QWidget):
     def _stop_voice(self) -> None:
         self._voice["on"] = False
         self._voice_timer.stop()
+        self._level = 0.0
         listener, self._listener = self._listener, None
         if listener:
             listener.cancel()
@@ -409,14 +514,18 @@ class Island(QWidget):
         if self.ui.cfg.voice_autosend and text and now - v["t"] >= self.ui.cfg.voice_pause + 1:
             v["on"] = False
             self._voice_timer.stop()
-            self._submit()
+            self._send(text, spoken=True)
         elif not text and now - v["start"] > 25:
             v["on"] = False
             self._voice_timer.stop()
             self.close_input()
 
-    def close_input(self, refocus: bool = True) -> None:
-        self._stop_voice()
+    def close_input(self, refocus: bool = True, end: bool = True) -> None:
+        """Close the box. In live mode that also turns the microphone off, unless `end` is False."""
+        if end and self.state == "listen":
+            self.live = False
+        if not self.live:
+            self._stop_voice()
         self.edit.clear()
         pending, self._pending = self._pending, None
         if self._busy():
@@ -441,35 +550,39 @@ class Island(QWidget):
         self.set_state("answer", answer, icon="✓" if ok else "✕", hold=min(30, 5 + len(answer) / 14))
 
     def watch_focus(self, ours: bool) -> None:
-        """Clicking away from an empty box closes it, so a paused task goes on."""
-        if self.state != "type":
+        """Clicking away from an empty box closes it, so a paused task goes on. Live listening goes on too."""
+        listening = self.state == "listen" and self.live
+        if self.state != "type" and not listening:
             self._had_focus = False
         elif ours:
             self._had_focus = True
-        elif self._had_focus and not self.edit.text().strip():
-            self.close_input(refocus=False)
+        elif self._had_focus and (listening or not self.edit.text().strip()):
+            self.close_input(refocus=False, end=False)
 
     def _submit(self) -> None:
         if self._listener:                   # Enter while talking: send what was said, once it is written down
             self._listener.finish()
             return
-        task = self.edit.text().strip()
-        if not self.ui.agent:
+        self._send(self.edit.text())
+
+    def _send(self, task: str, spoken: bool = False, overheard: bool = False) -> None:
+        task = task.strip()
+        if not self.ui.agent or not task:
             return
-        if not task:
-            return
-        self._stop_voice()
+        if not self.live:
+            self._stop_voice()
         self._pending = None
+        boxed = self.state in ("listen", "type")
         self.edit.clear()
         steering = self._busy()
         self.set_state("work", "Got it…" if steering else "Starting…")
-        if self.ui.prev_fg:
+        if boxed and self.ui.prev_fg:        # only the box ever takes the focus
             win32ui.force_foreground(self.ui.prev_fg)
         if steering:
             self.ui.agent.resume(task)
             return
         mode = self.ui.cfg.mode
-        QTimer.singleShot(150, lambda: self.ui.agent.start(task, mode))
+        QTimer.singleShot(150 if boxed else 0, lambda: self.ui.agent.start(task, mode, spoken, overheard))
 
     def eventFilter(self, obj, ev):
         if obj is self.edit and ev.type() == ev.Type.KeyPress:
@@ -534,7 +647,7 @@ class Island(QWidget):
             self.hover = inside
             if inside and self.ui.cfg.voice_engine != "windows":
                 self.ui.warm_voice()         # the click comes a moment later
-            if self.state == "idle":
+            if self.state == "idle" or (self.state == "live" and not self.text):
                 self._morph()
             self._wake()
         if inside:
@@ -562,7 +675,9 @@ class Island(QWidget):
         for name, r in self.hits.items():
             if r.contains(pos):
                 return self._hit(name)
-        if self.state == "idle":
+        if self.live and self.state not in ("type", "confirm"):
+            self.end_live()
+        elif self.state == "idle":
             self.open_input(voice=self.ui.cfg.click_to_talk)
         elif self.state in ("answer", "toast", "work"):
             self.open_input(voice=self.ui.cfg.click_to_talk)
@@ -583,7 +698,10 @@ class Island(QWidget):
         elif name == "mode":
             self.ui.cycle_mode()
         elif name == "mic":
-            if self.state == "type":
+            if self.live and self.state == "listen":
+                self.end_live()
+            elif self.state == "type":
+                self.live = self._can_live()
                 self.state = "listen"
                 self.edit.setPlaceholderText(self._placeholder())
                 self._begin_voice(0)
@@ -614,6 +732,8 @@ class Island(QWidget):
             g.setColorAt(0.66, QColor(255, 120, 200, 140))
             g.setColorAt(1.0, QColor(139, 124, 255, 230))
             p.setPen(QPen(g, 1.6))
+        elif self.state == "live":
+            p.setPen(QPen(QColor(94, 230, 208, 150), 1.3))
         elif self.hover and self.state == "idle":
             p.setPen(QPen(QColor(255, 255, 255, 50), 1))
         else:
@@ -654,7 +774,7 @@ class Island(QWidget):
         p.drawArc(arc, 200 * 16, 140 * 16)
         p.drawLine(QPointF(c.x(), c.y() + 7 * size), QPointF(c.x(), c.y() + 9.5 * size))
 
-    def _wave(self, p: QPainter, c: QPointF, now: float, active: bool) -> None:
+    def _wave(self, p: QPainter, c: QPointF, now: float, active: bool, k: float = 1.0) -> None:
         p.setPen(Qt.PenStyle.NoPen)
         for i in range(5):
             phase = now * (7 + i * 1.3) + i * 1.7
@@ -663,13 +783,13 @@ class Island(QWidget):
                 amp = 0.12 + min(1.0, self._level * 1.6) * wobble
             else:
                 amp = wobble if active else 0.25
-            h = 4 + 16 * amp
-            x = c.x() - 12 + i * 6
+            h = (4 + 16 * amp) * k
+            x = c.x() + (i * 6 - 12) * k
             grad = QLinearGradient(QPointF(x, c.y() - h / 2), QPointF(x, c.y() + h / 2))
             grad.setColorAt(0, TEAL)
             grad.setColorAt(1, VIOLET)
             p.setBrush(grad)
-            p.drawRoundedRect(QRectF(x - 1.6, c.y() - h / 2, 3.2, h), 1.6, 1.6)
+            p.drawRoundedRect(QRectF(x - 1.6 * k, c.y() - h / 2, 3.2 * k, h), 1.6 * k, 1.6 * k)
 
     def _chip(self, p: QPainter, rect: QRectF, text: str, name: str, fg=WHITE, bg=QColor(255, 255, 255, 28)):
         p.setPen(Qt.PenStyle.NoPen)
@@ -700,6 +820,30 @@ class Island(QWidget):
         p.drawText(QRectF(r.left() + 38, r.top(), r.width() - 76, r.height()),
                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
         self._mic(p, QPointF(r.right() - 22, r.center().y()), WHITE, 0.9)
+
+    def _paint_live(self, p, r, now):
+        """The microphone is on, without a box: talk whenever you like."""
+        if self.text:
+            self._wave(p, QPointF(r.left() + 28, r.center().y()), now, True, 0.9)
+            self._shimmer_text(p, QRectF(r.left() + 52, r.top(), r.width() - 70, r.height()), now)
+        elif self.hover or r.width() > 150:
+            self._wave(p, QPointF(r.left() + 26, r.center().y()), now, True, 0.8)
+            p.setFont(_font(10.5, QFont.Weight.DemiBold, display=True))
+            p.setPen(WHITE)
+            p.drawText(QRectF(r.left() + 48, r.top(), r.width() - 60, r.height()),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, "Listening. Click to stop")
+        else:
+            self._wave(p, QPointF(r.left() + 26, r.center().y()), now, True, 0.8)
+            self._mic(p, QPointF(r.right() - 20, r.center().y() - 0.5), TEAL, 0.72)
+
+    def _paint_ears(self, p, r, now, text: str) -> None:
+        """At the bottom left of a bigger card: the microphone is on, and what it hears."""
+        self._wave(p, QPointF(r.left() + 32, r.bottom() - 19), now, True, 0.6)
+        p.setFont(_font(8.5))
+        p.setPen(WHITE if self._overheard else FAINT)
+        box = QRectF(r.left() + 58, r.bottom() - 28, r.width() - 58 - 240, 18)
+        p.drawText(box, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   QFontMetricsF(p.font()).elidedText(self._overheard or text, Qt.TextElideMode.ElideLeft, box.width()))
 
     def _paint_listen(self, p, r, now):
         c = QPointF(r.left() + 28, r.center().y())
@@ -739,7 +883,10 @@ class Island(QWidget):
             p.drawText(QRectF(stop.left() - step_w - 4, r.top(), step_w, r.height()),
                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, st)
         mic_c = QPointF(stop.left() - 20 - step_w, r.center().y())
-        self._mic(p, mic_c, WHITE if self.hover else FAINT, 0.8)
+        if self.live:
+            self._wave(p, mic_c, now, True, 0.62)
+        else:
+            self._mic(p, mic_c, WHITE if self.hover else FAINT, 0.8)
         self._shimmer_text(p, QRectF(r.left() + 46, r.top(), mic_c.x() - 16 - r.left() - 46, r.height()), now)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(255, 95, 87, 60))
@@ -799,7 +946,10 @@ class Island(QWidget):
 
     def _paint_answer(self, p, r, now):
         ok = self.icon != "✕"
-        self._paint_message(p, r, now, GREEN if ok else RED, "✓" if ok else "✕", "Click to ask a follow-up")
+        self._paint_message(p, r, now, GREEN if ok else RED, "✓" if ok else "✕",
+                            "" if self.live else "Click to ask a follow-up")
+        if self.live:
+            self._paint_ears(p, r, now, "Listening. Click to stop")
         copied = now - self._copied < 1.5
         by = r.bottom() - 36
         self._chip(p, QRectF(r.right() - 90, by, 74, 24), "Copied ✓" if copied else "Copy", "copy")
@@ -814,10 +964,14 @@ class Island(QWidget):
         p.setFont(_font(8.5))
         p.setPen(FAINT)
         p.drawText(QRectF(r.left() + 58, r.bottom() - 26, r.width() - 76, 18),
-                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.sub)
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "" if self.live else self.sub)
+        if self.live:
+            self._paint_ears(p, r, now, "Listening. Click to stop")
 
     def _paint_confirm(self, p, r, now):
         self._paint_message(p, r, now, AMBER, "!", "")
+        if self.live:
+            self._paint_ears(p, r, now, "Click Allow, or say “no”")
         by = r.bottom() - 42
         allow = QRectF(r.right() - 116, by, 98, 30)
         deny = QRectF(r.right() - 224, by, 98, 30)
@@ -1096,6 +1250,9 @@ class SettingsDialog(QDialog):
         self.autosend = QCheckBox("Run the task when I stop talking")
         self.autosend.setChecked(cfg.voice_autosend)
         form.addRow("", self.autosend)
+        self.stay = QCheckBox("Keep listening after each request, until I click again")
+        self.stay.setChecked(cfg.voice_live)
+        form.addRow("", self.stay)
         self.engine = QComboBox()
         self.engine.addItems(["On this PC, no window (Whisper)", "Windows voice typing (Win+H)"])
         self.engine.setCurrentIndex(cfg.voice_engine == "windows")
@@ -1177,6 +1334,7 @@ class SettingsDialog(QDialog):
         cfg.claude_path = self.cli.text().strip()
         cfg.click_to_talk = self.click_talk.isChecked()
         cfg.voice_autosend = self.autosend.isChecked()
+        cfg.voice_live = self.stay.isChecked()
         cfg.voice_engine = "windows" if self.engine.currentIndex() else "local"
         cfg.voice_languages = self.languages.text().strip()
         cfg.reply_language = self.reply_language.text().strip()
@@ -1345,6 +1503,8 @@ class UI:
             self.island.setVisible(not full)
 
     def _keep_on_top(self) -> None:
+        if self.island.live and win32ui.is_locked():
+            self.island.end_live()                 # nobody is here to talk to us
         for w in (self.overlay, self.island):
             if w.isVisible():
                 win32ui.keep_topmost(int(w.winId()))
@@ -1459,6 +1619,8 @@ class UI:
     def toggle(self, voice: bool = False) -> None:
         if self.island.state in ("listen", "type"):
             self.island.close_input()
+        elif voice and self.island.live:
+            self.island.end_live()
         else:
             self.island.open_input(voice)
 
@@ -1522,7 +1684,13 @@ class UI:
         def _do():
             self.island.step = 0
             self.last_status = ""
-            self.island.show_answer(answer, ok)
+            if answer:
+                self.island.show_answer(answer, ok)
+            elif self.island.state == "work":      # nothing to answer: it wasn't meant for us
+                self.island.set_state("idle")
+            late = self.agent.take_added() if self.agent else ""
+            if late and self.island.live and self.island.state not in ("listen", "type"):
+                self.island._send(late, spoken=True, overheard=True)     # said just as the last task ended
             self.overlay.fade_companion()
             marks = self.overlay.marks
             QTimer.singleShot(12000, marks.clear)

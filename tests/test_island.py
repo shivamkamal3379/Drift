@@ -259,9 +259,10 @@ def test_window_styles_change_only_on_the_gui_thread(ui, monkeypatch):
 class FakeListener:
     made = []
 
-    def __init__(self, on_level, on_text, on_done, on_error, languages, pause):
+    def __init__(self, on_level, on_text, on_done, on_error, languages, pause, keep=False):
         self.on_level, self.on_text, self.on_done, self.on_error = on_level, on_text, on_done, on_error
-        self.languages, self.cancelled, self.finished, self.silent = languages, False, False, False
+        self.languages, self.keep = languages, keep
+        self.cancelled = self.finished = self.silent = False
         FakeListener.made.append(self)
 
     def start(self):
@@ -280,7 +281,7 @@ def ears(ui, monkeypatch):
     FakeListener.made = []
     monkeypatch.setattr(speech, "Listener", FakeListener)
     monkeypatch.setattr(speech, "installed", lambda: True)
-    ui.cfg.voice_engine, ui.cfg.voice_languages = "local", "en, hi"
+    ui.cfg.voice_engine, ui.cfg.voice_languages, ui.cfg.voice_live = "local", "en, hi", False
     return FakeListener.made
 
 
@@ -349,3 +350,200 @@ def test_the_orb_keeps_moving_at_rest(ui, monkeypatch):
     painted.clear()
     until(lambda: False, 0.6)
     assert 3 <= len(painted) <= 12 and len(set(painted)) > 2
+
+
+# ---------------------------------------------------------------- live: one click, many requests
+
+SESSIONS = []
+
+
+def press(ui):
+    from PySide6.QtGui import QMouseEvent
+    at = ui.island.rect_.center()
+    ui.island.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, at, at, Qt.MouseButton.LeftButton,
+                                          Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+
+
+@pytest.fixture
+def live(ui, pc, ears):  # noqa: F811
+    """`live(replies, replies, ...)`: one list of model replies per task. Returns the one listener."""
+    ui.cfg.voice_live = True
+
+    def begin(*tasks, hook=None):
+        SESSIONS[:] = [FakeSession(r, hook) for r in tasks]
+        ui.agent = Agent(ui.cfg, FakeBrain(*SESSIONS), ui)
+        ui.island.open_input(True)
+        assert ears[0].keep and ui.island.live
+        return ears[0]
+    return begin
+
+
+def answer(ui, text):
+    return lambda: ui.island.state == "answer" and ui.island.text == text and not ui.agent.busy
+
+
+def test_live_listening_takes_one_request_after_another(ui, live, ears):
+    ear = live([{"done": True, "answer": "Photo taken"}], [{"done": True, "answer": "Closed"}])
+    ear.on_done("Take a photo.")
+    assert until(answer(ui, "Photo taken"))
+    assert not ear.cancelled, "the microphone must stay on after a task"
+    ear.on_text("Close the")
+    assert until(lambda: ui.island._overheard == "Close the")
+    ear.on_done("Close the camera.")
+    assert until(answer(ui, "Closed"))
+    ui.island.set_state("idle")
+    assert ui.island.state == "live" and len(ears) == 1 and not ear.cancelled
+
+
+def test_the_next_click_turns_live_listening_off(ui, live, ears):
+    ear = live([{"done": True, "answer": "ok"}])
+    ui.island.close_input(end=False)              # the box closes by itself, the microphone stays on
+    assert ui.island.state == "live" and not ear.cancelled
+    ui.island.rect_ = ui.island._target_rect()
+    press(ui)
+    assert ear.cancelled and ui.island.state == "idle" and not ui.island.live
+    ear.on_done("too late")
+    until(lambda: False, 0.2)
+    assert not ui.agent.busy and ui.island.state == "idle"
+    ui.island.open_input(True)
+    assert len(ears) == 2 and ui.island.live, "and the click after that turns it on again"
+
+
+def test_a_click_while_it_works_only_turns_the_microphone_off(ui, live):
+    ear = live([{"actions": [click()]}, {"done": True, "answer": "ok"}],
+               hook=lambda n: time.sleep(0.4))
+    ear.on_done("do it")
+    assert until(state(ui, "work")) and until(lambda: ui.agent.busy)
+    ui.island.end_live()
+    assert ear.cancelled and ui.island.state == "work"
+    assert until(answer(ui, "ok")) and not ui.island.live
+
+
+def test_what_is_said_during_a_task_reaches_the_model_at_the_next_step(ui, live, pc):  # noqa: F811
+    box = {}
+
+    def hook(n):
+        if n == 1:
+            box["ear"].on_done("Then close it.")
+            time.sleep(0.4)
+    box["ear"] = live([{"actions": [click()]}, {"done": True, "answer": "Both done"}], hook=hook)
+    box["ear"].on_done("Open the camera.")
+    assert until(answer(ui, "Both done"))
+    assert "Then close it." in SESSIONS[0].asked[1]
+    assert any(d[0] == "click" for d in pc.did), "the step it was on is still finished"
+
+
+def test_what_is_said_as_a_task_ends_becomes_the_next_one(ui, live):
+    box = {}
+
+    def hook(n):
+        if not box.get("sent"):
+            box["sent"] = True
+            box["ear"].on_done("Now open Word.")
+            time.sleep(0.3)
+    box["ear"] = live([{"done": True, "answer": "One"}], [{"done": True, "answer": "Two"}], hook=hook)
+    box["ear"].on_done("First thing.")
+    assert until(answer(ui, "Two"))
+
+
+def test_saying_stop_stops_the_task_but_not_the_listening(ui, live):
+    ear = live([{"actions": [{"do": "wait", "seconds": 9}]}])
+    ear.on_done("Do something long.")
+    assert until(lambda: ui.agent.busy and ui.agent._steps == 1)
+    ear.on_done("Stop!")
+    assert until(answer(ui, "Stopped.")) and ui.island.live and not ear.cancelled
+
+
+def test_talk_that_is_not_for_drift_leaves_no_trace(ui, live, pc):  # noqa: F811
+    ear = live([{"ignore": True}])
+    ui.island.close_input(end=False)
+    ear.on_done("And then she said to him, let's go home.")
+    assert until(lambda: ui.agent.busy) and until(lambda: not ui.agent.busy and ui.island.state == "live")
+    assert pc.did == [] and not hasattr(pc, "history") and not ui.agent._recent
+
+
+@pytest.mark.parametrize("text", ["Okay.", "Thank you so much!", "Hmm."])
+def test_small_talk_costs_nothing(ui, live, text):
+    ear = live()
+    ui.island.close_input(end=False)
+    ear.on_done(text)
+    until(lambda: False, 0.2)
+    assert not ui.agent.busy and ui.island.state == "live"
+
+
+def test_a_voice_can_decline_but_never_allow(ui, live):
+    ear, answers = live(), []
+    ui.island.close_input(end=False)
+    ui.island.ask_confirm("Allow this?", answers.append)
+    for text in ("Yes.", "Allow it.", "Yes, do it."):
+        ear.on_done(text)
+    until(lambda: False, 0.3)
+    assert ui.island.state == "confirm" and answers == []
+    ear.on_done("No!")
+    assert until(lambda: answers == [False], 2)
+
+
+def test_the_microphone_is_off_while_typing_and_back_afterwards(ui, live, ears):
+    ear = live([{"done": True, "answer": "ok"}])
+    ui.island.type_by_hand()
+    assert ear.cancelled and ui.island.live
+    ui.island.edit.setText("hello")
+    ui.island._submit()
+    assert until(answer(ui, "ok")) and len(ears) == 2 and not ears[1].cancelled
+
+
+def test_live_listening_goes_on_when_another_window_is_clicked(ui, live):
+    ear = live()
+    ui.island.watch_focus(True)
+    ui.island.watch_focus(False)
+    assert ui.island.state == "live" and not ear.cancelled
+
+
+def test_escape_ends_live_listening(ui, live):
+    ear = live()
+    ui.island.close_input()
+    assert ui.island.state == "idle" and ear.cancelled and not ui.island.live
+
+
+def test_saying_stop_listening_turns_the_microphone_off(ui, live):
+    ear = live()
+    ui.island.close_input(end=False)
+    ear.on_done("Stop listening.")
+    assert until(state(ui, "idle")) and ear.cancelled
+
+
+def test_locking_the_pc_turns_the_microphone_off(ui, live, monkeypatch):
+    ear = live()
+    ui.island.close_input(end=False)
+    monkeypatch.setattr(island_mod.win32ui, "is_locked", lambda: True)
+    ui._keep_on_top()
+    assert ear.cancelled and ui.island.state == "idle"
+
+
+def test_an_unplugged_microphone_ends_live_listening(ui, live, ears):
+    ear = live()
+    ui.island.close_input(end=False)
+    ear.on_error("The microphone stopped working.")
+    assert until(state(ui, "toast")) and not ui.island.live and len(ears) == 1
+
+
+def test_live_listening_stays_in_sight_over_full_screen_apps(ui, live, monkeypatch):
+    monkeypatch.setattr(island_mod.win32ui, "is_fullscreen", lambda hwnd: True)
+    live()
+    ui.island.close_input(end=False)
+    ui._track_foreground()
+    assert ui.island.isVisible(), "an open microphone must always be visible"
+    ui.island.end_live()
+    ui._track_foreground()
+    assert not ui.island.isVisible()
+
+
+@pytest.mark.parametrize("st", ["live", "answer", "confirm", "work", "toast"])
+def test_every_state_can_be_drawn_while_live(ui, live, st):
+    live()
+    ui.island.close_input(end=False)
+    for heard in ("", "open the camera"):
+        ui.island.set_state(st, "Some text" if st != "live" else heard)
+        ui.island._heard(heard)
+        ui.island._level = 0.4
+        assert not ui.island.grab().isNull()

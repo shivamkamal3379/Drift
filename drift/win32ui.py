@@ -7,6 +7,11 @@ from ctypes import wintypes
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+wtsapi32.WTSQuerySessionInformationW.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                                                 ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD))
+wtsapi32.WTSFreeMemory.argtypes = (ctypes.c_void_p,)
+
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x20
 WS_EX_LAYERED = 0x80000
@@ -82,6 +87,18 @@ def keep_topmost(hwnd: int) -> None:
 
 def foreground() -> int:
     return user32.GetForegroundWindow() or 0
+
+
+def is_locked() -> bool:
+    """Is the PC locked? (An admin prompt doesn't count.)"""
+    buf, size = ctypes.c_void_p(), wintypes.DWORD()
+    # WTSSessionInfoEx of the current session: level, session id, state, then the lock flag (0 = locked)
+    if not wtsapi32.WTSQuerySessionInformationW(None, 0xFFFFFFFF, 25, ctypes.byref(buf), ctypes.byref(size)):
+        return False
+    try:
+        return size.value >= 20 and ctypes.c_int32.from_address(buf.value + 16).value == 0
+    finally:
+        wtsapi32.WTSFreeMemory(buf)
 
 
 def is_window(hwnd: int) -> bool:
