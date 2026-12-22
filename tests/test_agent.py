@@ -152,6 +152,16 @@ def test_nonsense_from_the_model_never_ends_the_task(pc, bad):
     ({"do": "open", "target": r"C:\Users\x\Downloads\setup.exe"}, "", True),
     ({"do": "open", "target": r"\\evil\share\a.txt"}, "", True), ({"do": "open", "target": "notepad"}, "", False),
     ({"do": "open", "target": "https://example.com/a.exe"}, "", False),
+    ({"do": "key", "keys": "shift+del"}, "", True), ({"do": "key", "keys": "Delete + Shift"}, "", True),
+    ({"do": "key", "keys": "control+enter"}, "Inbox - Gmail", True), ({"do": "key", "keys": "delete"}, "Editor", False),
+    ({"do": "key", "keys": "delete"}, "Inbox - Gmail", True), ({"do": "key", "keys": "nonsense"}, "Inbox - Gmail", False),
+    ({"do": "open", "target": "cmd /c rd /s /q C:\\x"}, "", True), ({"do": "open", "target": "shutdown /s /t 0"}, "", True),
+    ({"do": "open", "target": r"C:\x\setup.exe /S"}, "", True), ({"do": "open", "target": "shutdown"}, "", True),
+    ({"do": "open", "target": "ping example.com"}, "", True), ({"do": "open", "target": "uninstall Zoom"}, "", True),
+    ({"do": "open", "target": "Some New App 2"}, "", False), ({"do": "open", "target": "ms-settings:bluetooth"}, "", False),
+    ({"do": "open", "target": "downloads"}, "", False), ({"do": "open", "target": ""}, "", False),
+    (click("invoice.exe", clicks=2), "", True), (click("invoice.pdf", clicks=2), "", False),
+    ({"do": "drag", "label": "report to Recycle Bin"}, "", True), ({"do": "drag", "label": "slider"}, "", False),
 ])
 def test_what_needs_permission(pc, action, title, asks):
     pc.title = title
@@ -269,3 +279,94 @@ def test_typing_resumes_where_it_was_paused(pc, monkeypatch):
     box["a"] = a = Agent(Config(instant_commands=False), FakeBrain(s), ui)
     a.start("go", "drive")
     assert ui.done.wait(10) and ui.ok and "".join(typed) == "hello world"
+
+
+def test_delete_in_file_explorer_asks(pc):
+    pc.process = "explorer.exe"
+    assert Agent(Config(), FakeBrain(), FakeUI())._is_risky({"do": "key", "keys": "del"})
+
+
+def _ui_that_changes(pc, **change):
+    class UI(FakeUI):
+        def confirm(self, q):
+            for k, v in change.items():
+                setattr(pc, k, v)
+            return super().confirm(q)
+    return UI()
+
+
+@pytest.mark.parametrize("change", [{"shade": 200}, {"window": 2}])
+def test_an_allowed_click_waits_when_the_screen_moved_on(pc, change):
+    """Asking closes an open menu. The click must not land on what is behind it, and must not ask twice."""
+    ui = _ui_that_changes(pc, **change)
+    s = FakeSession([{"actions": [click("Delete")]}, {"actions": [click("Delete")]}, {"done": True, "answer": "ok"}],
+                    hook=lambda n: pc.did.append(("ask", n)))
+    run(s, ui=ui)
+    assert [d[0] for d in pc.did] == ["ask", "ask", "click", "ask"] and len(ui.asked) == 1
+    assert "user allowed it" in s.asked[1]
+
+
+def test_an_approval_is_used_only_once(pc):
+    ui = _ui_that_changes(pc, shade=200)
+    run(FakeSession([{"actions": [click("Delete")]}, {"actions": [click("Delete"), click("Delete")]},
+                     {"done": True, "answer": "ok"}]), ui=ui)
+    assert len(ui.asked) == 2
+
+
+def test_the_question_shows_the_whole_command(pc):
+    pc.title = "Windows PowerShell"
+    ui = FakeUI(allow=False)
+    run(FakeSession([{"actions": [{"do": "type", "text": "echo " + "x" * 60 + "; rm -r C:/work\n"}]}]), ui=ui)
+    assert "rm -r C:/work" in ui.asked[0]
+
+
+def test_key_repeats_stop_at_once(pc, monkeypatch):
+    box = {}
+
+    def press(keys):
+        pc.did.append(keys)
+        if len(pc.did) == 2:
+            box["a"].request_stop("Stopped.")
+    monkeypatch.setattr(agent_mod.winput, "press", press)
+    ui = FakeUI()
+    s = FakeSession([{"actions": [{"do": "key", "keys": "down", "times": 30}]}])
+    box["a"] = a = Agent(Config(instant_commands=False), FakeBrain(s), ui)
+    a.start("go", "drive")
+    assert ui.done.wait(5) and not ui.ok and len(pc.did) == 2
+
+
+def test_taking_the_mouse_stops_typing_midway(pc, monkeypatch):
+    def slow(text, delay, should_stop=None):
+        for i in range(len(text)):
+            if should_stop():
+                return i
+            pc.did.append(text[i])
+            if i == 2:
+                pc.pos = (900, 900)
+        return len(text)
+    monkeypatch.setattr(agent_mod.winput, "type_text", slow)
+    _, ui = run(FakeSession([{"actions": [{"do": "type", "text": "x" * 60}]}]))
+    assert not ui.ok and "mouse" in ui.answer and len(pc.did) == 3
+
+
+def test_running_out_of_steps_is_not_success(pc):
+    ui = FakeUI()
+    a = Agent(Config(instant_commands=False, max_steps=2), FakeBrain(FakeSession([{"actions": [click()]}] * 2)), ui)
+    a.start("go", "drive")
+    assert ui.done.wait(5) and not ui.ok and "2 steps" in ui.answer
+
+
+def test_guide_mode_explains_even_instant_commands(pc):
+    ui = FakeUI()
+    s = FakeSession([{"done": True, "answer": "Press Win+I"}])
+    Agent(Config(), FakeBrain(s), ui).start("open settings", "guide")
+    assert ui.done.wait(5) and ui.answer == "Press Win+I"
+
+
+def test_real_scrolling_can_be_interrupted(monkeypatch):
+    from drift import winput
+    sent = []
+    monkeypatch.setattr(winput, "_send", lambda *a: sent.append(a))
+    monkeypatch.setattr(winput, "move", lambda x, y: None)
+    winput.scroll(0, 0, -20, should_stop=lambda: len(sent) >= 3)
+    assert len(sent) == 3

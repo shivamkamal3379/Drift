@@ -19,8 +19,11 @@ class AnthropicSession(Session):
     def __init__(self, model: str, system: str, api_key: str | None, effort: str):
         try:
             import anthropic
-        except ImportError:
+        except ModuleNotFoundError:
             raise BrainError("The anthropic package is missing: pip install anthropic") from None
+        except ImportError as e:
+            raise BrainError(f"Windows didn't let the anthropic package load ({e}). Smart App Control blocks it "
+                             "on some PCs. Use the Claude Code CLI, or Claude through OpenRouter.") from None
         self._anthropic = anthropic
         self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
         self.model = model or "claude-opus-5-5"

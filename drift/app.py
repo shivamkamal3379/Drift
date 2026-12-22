@@ -84,7 +84,12 @@ def run_gui(force_setup: bool = False) -> int:
         if agent.busy:
             agent.request_stop("Stopped (Esc pressed twice).")
 
-    watcher = InputWatcher(on_hotkey, on_esc_twice, agent.on_user_key)
+    def on_user_key(vk):          # real key presses only; dictated text doesn't come this way
+        agent.on_user_key(vk)
+        if ui.island.state == "listen" and vk != 0x20:      # Space may still be held from the shortcut
+            ui.post(ui.island.type_by_hand)
+
+    watcher = InputWatcher(on_hotkey, on_esc_twice, on_user_key)
     # another app may already hold a shortcut, so each has a fallback
     watcher.start([("toggle", [cfg.hotkey, "ctrl+alt+space"]),
                    ("voice", [cfg.voice_hotkey, "ctrl+alt+shift+space"])])

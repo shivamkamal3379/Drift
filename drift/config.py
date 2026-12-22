@@ -5,6 +5,8 @@ import json
 import logging
 import logging.handlers
 import os
+import threading
+import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -78,9 +80,20 @@ class Config:
         for attr, (env_value, file_value) in self._overrides.items():
             if data[attr] == env_value:      # still the override, so keep what the file had
                 data[attr] = file_value
-        tmp = CONFIG_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        os.replace(tmp, CONFIG_FILE)
+        tmp = CONFIG_FILE.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            for attempt in range(5):         # another Drift or a virus scanner may hold the file for a moment
+                try:
+                    os.replace(tmp, CONFIG_FILE)
+                    return
+                except PermissionError:
+                    time.sleep(0.02 * (attempt + 1))
+            logging.warning("settings file is in use, not saved")
+        except OSError:
+            logging.exception("could not save settings")
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def setup_logging() -> None:

@@ -41,14 +41,21 @@ def test_parse_combo():
     ("press ctrl+shift+t", {"do": "key", "keys": "ctrl+shift+t"}),
     ("open notepad", {"do": "open", "target": "notepad"}),
     ("open github.com", {"do": "open", "target": "https://github.com"}),
+    ("Type hello there", {"do": "type", "text": "hello there"}),
+    ('type "a note to Rahul"', {"do": "type", "text": "a note to Rahul"}),
+    ("press the", None),
 ])
 def test_instant_commands(text, expected):
     acts = instant.parse(text)
+    if expected is None:
+        assert acts is None
+        return
     assert acts and all(acts[0].get(k) == v for k, v in expected.items())
 
 
 @pytest.mark.parametrize("text", [
-    "open the latest email from Sam", "find cheap flights to Delhi", "what is on my screen",
+    "type a thank you email to Rahul", "Type out my address", "open resume.pdf", "press the submit button",
+    "look at the invoice in google", "again", "open the latest email from Sam", "find cheap flights to Delhi", "what is on my screen",
 ])
 def test_instant_leaves_real_requests_to_the_model(text):
     assert instant.parse(text) is None
@@ -133,6 +140,8 @@ def test_env_overrides_never_reach_the_config_file(monkeypatch, tmp_path):
     ("search lofi on youtube", "https://www.youtube.com/results?search_query=lofi"),
     ("Open YouTube and search for cat videos.", "https://www.youtube.com/results?search_query=cat+videos"),
     ("search C++ on google", "https://www.google.com/search?q=C%2B%2B"),
+    ("search youtube for lo-fi", "https://www.youtube.com/results?search_query=lo-fi"),
+    ("look up monsoon on wikipedia", "https://en.wikipedia.org/w/index.php?search=monsoon"),
 ])
 def test_instant_searches(text, url):
     assert instant.parse(text)[0]["target"] == url
@@ -206,3 +215,108 @@ def test_token_limit_parameter_adapts(server):
     server.script = [(400, {"error": "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens'"}), (200, OK)]
     assert _session(server).ask(ASK) == "hi"
     assert "max_tokens" in server.seen[0] and "max_completion_tokens" in server.seen[1]
+
+
+def test_two_drifts_saving_at_once_never_crash(monkeypatch, tmp_path):
+    import json
+    import threading
+
+    from drift import config
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / "config.json")
+    errors = []
+
+    def save():
+        try:
+            for _ in range(15):
+                config.Config().save()
+        except Exception as e:
+            errors.append(e)
+    ts = [threading.Thread(target=save) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors and json.loads((tmp_path / "config.json").read_text())["mode"] == "drive"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def _custom(server):
+    from drift.config import Config
+    return Config(provider="openai-compatible", model="m", base_url=f"http://127.0.0.1:{server.server_port}")
+
+
+def test_setup_check_needs_a_model_that_can_see(server):
+    from drift.providers import BrainError, check
+    server.script = [(200, {"choices": [{"message": {"content": "Red."}}]})]
+    assert "It can see" in check(_custom(server))
+    assert server.seen[0]["messages"][-1]["content"][0]["type"] == "image_url"
+    server.script = [(200, {"choices": [{"message": {"content": "I can't view images"}}]})]
+    with pytest.raises(BrainError, match="accepts images"):
+        check(_custom(server))
+
+
+def test_model_list_keeps_only_vision_models(monkeypatch):
+    from drift import providers
+    from drift.providers import http
+    monkeypatch.setattr(http, "request_json", lambda *a: {"data": [
+        {"id": "b-vision", "architecture": {"input_modalities": ["text", "image"]}},
+        {"id": "a-text", "architecture": {"input_modalities": ["text"]}}, {"id": "c-unknown"}]})
+    assert providers.list_models("openrouter", "k") == ["b-vision", "c-unknown"]
+
+
+def test_again_only_repeats_a_scroll_just_before(monkeypatch):
+    instant.parse("scroll down")
+    assert instant.parse("again")[0]["do"] == "scroll" and instant.parse("more")[0]["do"] == "scroll"
+    instant.parse("new tab")
+    assert instant.parse("again") is None
+    instant.parse("scroll up")
+    now = instant.time.monotonic()
+    monkeypatch.setattr(instant.time, "monotonic", lambda: now + 300)
+    assert instant.parse("again") is None
+
+
+def test_the_primary_monitor_is_found_wherever_it_is_listed():
+    from drift.screen import _primary
+    left = {"left": -1920, "top": 0}
+    main = {"left": 0, "top": 0}
+    assert _primary([{}, left, main]) is main and _primary([{}, main, left]) is main
+
+
+def test_a_new_key_in_settings_replaces_the_one_in_env(monkeypatch, tmp_path):
+    from drift import envfile, providers
+    f = tmp_path / ".env"
+    monkeypatch.setattr(envfile, "env_path", lambda: f)
+    monkeypatch.setattr(envfile, "_ours", set())
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    envfile.set_value("OPENAI_API_KEY", "old")
+    providers.set_key("openai", "new")
+    assert providers.get_key("openai") == "new" and "OPENAI_API_KEY=new" in f.read_text()
+    envfile._ours.clear()                      # now as if it were set in Windows itself
+    with pytest.raises(ValueError, match="environment variables"):
+        providers.set_key("openai", "newer")
+
+
+def test_an_old_spare_session_is_replaced_before_it_is_needed(monkeypatch):
+    import threading
+
+    from drift import brain
+    from drift.config import Config
+
+    class Spare:
+        killed = False
+
+        def __init__(self, age=0):
+            self.started = brain.time.monotonic() - age
+
+        def alive(self):
+            return True
+
+        def kill(self):
+            self.killed = True
+    made = threading.Event()
+    monkeypatch.setattr(brain, "make_session", lambda *a: (made.set(), Spare())[1])
+    b = brain.Brain(Config())
+    old = b._spare = Spare(age=4000)
+    b._spare_key = b._key()
+    b.prewarm()
+    assert made.wait(3) and b.take() is not old and old.killed

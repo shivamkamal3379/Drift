@@ -134,7 +134,7 @@ class ClaudeCliSession(Session):
                 continue
             if ev is None:
                 raise self._died()
-            self.cost += float(ev.get("total_cost_usd") or 0)
+            self.cost = max(self.cost, float(ev.get("total_cost_usd") or 0))   # a running total
             if ev.get("is_error"):
                 raise BrainError(f"Claude CLI error: {ev.get('result') or ev.get('subtype')}")
             return str(ev.get("result") or "")

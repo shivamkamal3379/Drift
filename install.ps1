@@ -15,13 +15,12 @@
 #>
 param(
     [switch]$NoLaunch,          # install only, don't start Drift
-    [switch]$WithAnthropicSdk,  # also install the official anthropic package
     [string]$Dir = "",          # where to put Drift for the one-line install
     [switch]$NoShortcuts        # skip the Start menu and desktop shortcuts
 )
 
 function Install-Drift {
-    param([bool]$NoLaunch, [bool]$WithAnthropicSdk, [string]$Dir, [bool]$NoShortcuts)
+    param([bool]$NoLaunch, [string]$Dir, [bool]$NoShortcuts)
     $ErrorActionPreference = "Stop"
     $repo = "shivamkamal3379/Drift"
 
@@ -93,10 +92,15 @@ function Install-Drift {
         & $pyExe @pyArgs -m venv (Join-Path $root ".venv")
     }
     Say "Installing (a minute the first time)"
+    $before = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"  # or PowerShell 5.1 treats any warning pip prints as a failure
     & $venvPy -m pip install --upgrade pip --quiet --disable-pip-version-check 2>$null
-    $target = if ($WithAnthropicSdk) { ".[anthropic]" } else { "." }
-    & $venvPy -m pip install -e $target --quiet --disable-pip-version-check
-    if ($LASTEXITCODE -ne 0) { throw "pip install failed (see above)." }
+    $env:PYTHONWARNINGS = "ignore"      # setuptools prints a harmless note about editable installs
+    & $venvPy -m pip install -e . --quiet --disable-pip-version-check
+    $pipExit = $LASTEXITCODE
+    Remove-Item Env:PYTHONWARNINGS
+    $ErrorActionPreference = $before
+    if ($pipExit -ne 0) { throw "pip install failed (see above)." }
 
     # ---- 4. shortcuts -----------------------------------------------------
     $pythonw = Join-Path $root ".venv\Scripts\pythonw.exe"
@@ -129,4 +133,4 @@ function Install-Drift {
     Write-Host ""
 }
 
-Install-Drift -NoLaunch ([bool]$NoLaunch) -WithAnthropicSdk ([bool]$WithAnthropicSdk) -Dir "$Dir" -NoShortcuts ([bool]$NoShortcuts)
+Install-Drift -NoLaunch ([bool]$NoLaunch) -Dir "$Dir" -NoShortcuts ([bool]$NoShortcuts)

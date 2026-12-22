@@ -183,6 +183,11 @@ def press(combo: str, hold: float = 0.02) -> None:
             time.sleep(0.008)
 
 
+def modifiers_down() -> bool:
+    """Is ctrl, shift, alt or win held right now?"""
+    return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in MODIFIERS)
+
+
 def release_all_modifiers() -> None:
     for vk in MODIFIERS:
         if user32.GetAsyncKeyState(vk) & 0x8000:
@@ -251,12 +256,14 @@ def click(x: int, y: int, button: str = "left", clicks: int = 1) -> None:
             time.sleep(0.06)
 
 
-def scroll(x: int, y: int, notches: int, horizontal: bool = False) -> None:
+def scroll(x: int, y: int, notches: int, horizontal: bool = False, should_stop=None) -> None:
     move(x, y)
     time.sleep(0.02)
     flag = MOUSEEVENTF_HWHEEL if horizontal else MOUSEEVENTF_WHEEL
     step = 1 if notches > 0 else -1
     for _ in range(min(abs(int(notches)), 40)):
+        if should_stop and should_stop():
+            break
         _send(_mouse_input(flag, 120 * step))
         time.sleep(0.025)
 

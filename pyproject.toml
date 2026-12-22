@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "drift-agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "Talk or type, and Drift uses your Windows PC for you. An open-source voice and screen agent for Windows that works with the Claude Code CLI or any vision model API."
 readme = "README.md"
 license = "MIT"
@@ -27,10 +27,10 @@ dependencies = [
     "pillow>=10",
     "PySide6-Essentials>=6.6",
     "keyring>=25",
+    "anthropic>=1.0",
 ]
 
 [project.optional-dependencies]
-anthropic = ["anthropic>=1.0"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.urls]

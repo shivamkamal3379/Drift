@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 import webbrowser
@@ -20,13 +21,28 @@ log = logging.getLogger("drift.agent")
 # A second net under the model's own "risky" flag. These words mean trouble anywhere in a label...
 RISKY_WORDS = re.compile(
     r"\b(send|publish|delete|erase|buy|purchase|pay|checkout|check out|place (?:your )?order|transfer|submit|"
-    r"uninstall|sign out|log out|unsubscribe|empty (?:trash|recycle bin)|reply all|factory reset)\b", re.I)
+    r"uninstall|sign out|log out|unsubscribe|empty (?:trash|recycle bin)|reply all|factory reset|"
+    r"run anyway|run as administrator)\b", re.I)
 # ...and these only as a command: "Post", "Confirm booking", "Remove button", not "Blog post" or "Sort order".
 RISKY_COMMANDS = re.compile(
     r"^(?:the\s+)?(?:post|tweet|confirm|remove|order(?: now)?|reset|format|forward)"
     r"(?:\s+(?:button|now|all|it|this|email|message|mail|disk|drive|order|payment|booking|account|pc)\b.*)?$", re.I)
-RISKY_KEYS = {"shift+delete", "alt+f4", "win+l"}
-SUBMIT_KEYS = {"enter", "return", "ctrl+enter", "ctrl+return"}
+
+
+def _combo(keys: str) -> frozenset[int]:
+    """The keys of a shortcut however it is written ("shift+del", "Delete + Shift"), left and right alike."""
+    try:
+        return frozenset({0xA1: 0xA0, 0xA3: 0xA2, 0xA5: 0xA4, 0x5C: 0x5B}.get(vk, vk) for vk in winput.parse_combo(keys))
+    except ValueError:
+        return frozenset()
+
+
+RISKY_KEYS = {_combo(k) for k in ("shift+delete", "alt+f4", "win+l")}
+SUBMIT_KEYS = {_combo(k) for k in ("enter", "ctrl+enter", "alt+s")}
+DELETE_KEYS = {_combo(k) for k in ("delete", "ctrl+d")}
+# Where Delete removes files, mails or photos instead of a letter
+DELETES_ITEMS = re.compile(r"gmail|outlook|google drive|google photos|onedrive|dropbox", re.I)
+DELETING_APPS = {"explorer.exe", "olk.exe", "outlook.exe", "photos.exe"}
 # Where Enter sends a message or runs a command
 SENDS_ON_ENTER = re.compile(
     r"whatsapp|telegram|slack|discord|microsoft teams|messenger|instagram|signal|gmail|outlook|google chat|"
@@ -34,12 +50,16 @@ SENDS_ON_ENTER = re.compile(
 SENDING_APPS = {"whatsapp.exe", "whatsapp.root.exe", "telegram.exe", "slack.exe", "discord.exe", "ms-teams.exe",
                 "teams.exe", "signal.exe", "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
                 "conhost.exe", "mintty.exe", "olk.exe", "outlook.exe"}
-RUNS_CODE = re.compile(r"\.(exe|bat|cmd|ps1|vbs|js|jse|wsf|msi|scr|com|reg|hta|lnk|jar|py)$", re.I)
+RUNS_CODE = re.compile(r"\.(exe|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|msi|msix|appx|scr|com|pif|cpl|msc|reg|hta|lnk|url|"
+                       r"jar|py|pyw|chm|docm|xlsm|pptm)\b(?=\W*(?:$|\s))", re.I)
+PLAIN_NAME = re.compile(r"^(?!.*(?:^|\s)-)[\w&'+. -]+$")       # an app name, not a command line
+SETTINGS_PAGE = re.compile(r"^ms-settings:[\w-]*$", re.I)
 
 MOUSE_TAKEOVER_PX = 40
 CONTEXT_SECONDS = 15 * 60
 GUIDE_WAIT_SECONDS = 120
 ENTER_VK = 0x0D
+APPROVAL_SECONDS = 90
 
 
 class Stopped(Exception):
@@ -69,6 +89,7 @@ class Agent:
         self._stop_reason = "Stopped."
         self._user_enter = threading.Event()
         self._recent: deque[tuple[float, str, str]] = deque(maxlen=3)
+        self._approved: dict[str, float] = {}    # allowed by the user but not done yet
 
     # ------------------------------------------------------------ control
     def request_stop(self, reason: str = "Stopped.") -> None:
@@ -113,11 +134,20 @@ class Agent:
             raise Replan
         if self.takeover.is_set():
             raise Stopped("You took over the keyboard, so I stopped.")
-        if self.executing and self._expected_cursor:
-            x, y = winput.cursor_pos()
-            ex, ey = self._expected_cursor
-            if abs(x - ex) > MOUSE_TAKEOVER_PX or abs(y - ey) > MOUSE_TAKEOVER_PX:
-                raise Stopped("You moved the mouse, so I stopped.")
+        if self._mouse_taken():
+            raise Stopped("You moved the mouse, so I stopped.")
+
+    def _mouse_taken(self) -> bool:
+        if not self.executing or not self._expected_cursor:
+            return False
+        x, y = winput.cursor_pos()
+        ex, ey = self._expected_cursor
+        return abs(x - ex) > MOUSE_TAKEOVER_PX or abs(y - ey) > MOUSE_TAKEOVER_PX
+
+    def _interrupted(self) -> bool:
+        """Checked between characters and scroll notches; `_check` then says what to do about it."""
+        return (self.stop_event.is_set() or self.takeover.is_set() or not self._resume.is_set()
+                or bool(self._steer) or self._mouse_taken())
 
     def _sleep(self, seconds: float) -> None:
         end = time.monotonic() + seconds
@@ -147,6 +177,7 @@ class Agent:
         self.takeover.clear()
         self._resume.set()
         self._steer.clear()
+        self._approved.clear()
         self._steps = 0
         self._stop_reason = "Stopped."
         threading.Thread(target=self._run, args=(task, mode), daemon=True, name="agent").start()
@@ -156,7 +187,8 @@ class Agent:
         answer, ok = "", True
         try:
             self.ui.status("Starting…", working=True)
-            acts = instant.parse(task) if self.cfg.instant_commands else None
+            # in guide mode the user wants to be shown how, so the model answers
+            acts = instant.parse(task) if self.cfg.instant_commands and mode != "guide" else None
             if acts is not None:
                 answer = self._run_instant(acts, mode)
             else:
@@ -197,7 +229,7 @@ class Agent:
         for a in acts:
             result = self._perform(a, None)
             if result.startswith(("failed", "open failed")):
-                return result
+                raise Stopped(result[:1].upper() + result[1:].split(". Get back")[0])
         return f"{labels[:1].upper() + labels[1:]} ✓"
 
     # ------------------------------------------------------------ model loop
@@ -317,7 +349,8 @@ class Agent:
                 before = shot.thumb if acted else None
             except Replan:
                 continue
-        return f"I stopped after {self.cfg.max_steps} steps without finishing. Say “continue” and I'll keep going."
+        raise Stopped(f"I stopped after {self.cfg.max_steps} steps without finishing. "
+                      "Say “continue” and I'll keep going.")
 
     def _take_steer(self) -> str:
         texts, self._steer = self._steer, []
@@ -359,39 +392,96 @@ class Agent:
             return True
         if kind == "click":
             label = str(a.get("label") or "").strip()
-            return bool(RISKY_WORDS.search(label) or RISKY_COMMANDS.match(label))
+            return bool(RISKY_WORDS.search(label) or RISKY_COMMANDS.match(label)
+                        or (_num(a.get("clicks"), 1) >= 2 and RUNS_CODE.search(label)))
+        if kind == "drag":
+            return bool(re.search(r"recycle bin|\btrash\b", str(a.get("label") or ""), re.I))
         if kind == "key":
-            keys = str(a.get("keys", "")).lower().replace(" ", "")
+            keys = _combo(str(a.get("keys") or ""))
             return (keys in RISKY_KEYS or bool(RISKY_WORDS.search(str(a.get("label") or "")))
-                    or (keys in SUBMIT_KEYS and self._enter_sends()))
+                    or (keys in SUBMIT_KEYS and self._enter_sends())
+                    or (keys in DELETE_KEYS and self._delete_removes_items()))
         if kind == "type":
             return "\n" in str(a.get("text", "")) and self._enter_sends()
         if kind == "open":
-            t = str(a.get("target", "")).strip().strip('"')
-            return t.startswith("\\\\") or bool(RUNS_CODE.search(t) and re.search(r"[\\/]", t)
-                                               and not re.match(r"https?://", t, re.I))
+            return self._open_is_risky(str(a.get("target") or ""))
         return False
+
+    @staticmethod
+    def _open_is_risky(target: str) -> bool:
+        """Known apps, folders, documents and web pages just open; programs and command lines ask first."""
+        t = target.strip().strip('"').rstrip(". ")
+        if not t or re.match(r"https?://", t, re.I) or SETTINGS_PAGE.match(t):
+            return False
+        if t.startswith(("\\\\", "//")):
+            return True                  # someone else's computer
+        if os.path.isabs(t) and os.path.exists(t):
+            return bool(RUNS_CODE.search(t))
+        if apps.resolve(t):
+            return False
+        # it would be typed into Start search, which also runs commands ("shutdown /s", "logoff")
+        return bool(not PLAIN_NAME.match(t) or RUNS_CODE.search(t) or RISKY_WORDS.search(t)
+                    or shutil.which(t.split()[0]))
+
+    @staticmethod
+    def _delete_removes_items() -> bool:
+        return (screen.foreground_process() in DELETING_APPS
+                or bool(DELETES_ITEMS.search(screen.foreground_title())))
 
     @staticmethod
     def _enter_sends() -> bool:
         return (screen.foreground_process() in SENDING_APPS
                 or bool(SENDS_ON_ENTER.search(screen.foreground_title())))
 
-    def _confirm_if_risky(self, a: dict) -> None:
+    def _confirm_if_risky(self, a: dict, shot) -> str:
+        """Ask first if needed. Returns "" to go ahead, or why the action no longer fits the screen."""
         if not self.cfg.confirm_risky or not self._is_risky(a):
-            return
+            return ""
+        what = describe(a, full=True)
+        if time.monotonic() - self._approved.pop(what, -1e9) < APPROVAL_SECONDS:
+            return ""                    # allowed a moment ago, but the screen had moved on
         self.executing = False
-        ok = self.ui.confirm(f"Allow this? {describe(a)}")
+        window, spot = screen.foreground_window(), self._look_at_target(a, shot)
+        ok = self.ui.confirm(f"Allow this? {what}")
         if self.stop_event.is_set():
             raise Stopped(self._stop_reason)
         if not ok:
             raise Stopped(f"You declined: {describe(a)}. I stopped there.")
+        if str(a.get("do")).lower() == "open":
+            return ""
+        # Answering took the focus, which closes menus. Never click or type into whatever is there now.
+        end = time.monotonic() + 1.0
+        while window and screen.foreground_window() != window and time.monotonic() < end:
+            self._sleep(0.05)
+        self._sleep(0.15)
+        if window and screen.foreground_window() != window:
+            why = "another window is in front now"
+        elif spot is not None and screen.changed_pixels(spot, self._look_at_target(a, shot)) > max(6, spot.width
+                                                                                                * spot.height * 0.03):
+            why = "that spot changed while asking (a menu may have closed)"
+        else:
+            return ""
+        self._approved[what] = time.monotonic()
+        return f"the user allowed it, but {why}. Get back to it and repeat the same action; it won't ask again"
+
+    @staticmethod
+    def _look_at_target(a: dict, shot):
+        """A small grayscale patch of the screen around a click's target."""
+        if shot is None or str(a.get("do")).lower() not in ("click", "drag"):
+            return None
+        x, y = shot.to_screen(_num(a.get("x")), _num(a.get("y")))
+        view = screen.glance()
+        cx = round((x - shot.left) * view.width / shot.width)
+        cy = round((y - shot.top) * view.height / shot.height)
+        return view.crop((max(0, cx - 30), max(0, cy - 8), min(view.width, cx + 30), min(view.height, cy + 8)))
 
     def _perform(self, a: dict, shot) -> str:
         kind = str(a.get("do", "")).lower()
         try:
             label = describe(a)
-            self._confirm_if_risky(a)
+            stale = self._confirm_if_risky(a, shot)
+            if stale:
+                return f"failed {label}: {stale}"
             # The user is free to move the mouse while the model thinks; only movement from here on counts.
             self._expected_cursor = winput.cursor_pos()
             self._check()
@@ -421,8 +511,9 @@ class Agent:
                 return f"pointed at {label}"
             if kind == "scroll":
                 amt = int(_num(a.get("amount"), -5)) or -5
-                winput.scroll(x, y, amt, bool(a.get("horizontal")))
                 self._expected_cursor = (x, y)
+                winput.scroll(x, y, amt, bool(a.get("horizontal")), should_stop=self._interrupted)
+                self._check()
                 return f"scrolled {amt:+d} at {label}"
             if kind == "drag":
                 x2, y2 = shot.to_screen(_num(a.get("x2")), _num(a.get("y2")))
@@ -435,6 +526,7 @@ class Agent:
                 keys = str(a.get("keys") or "")
                 self.ui.status(f"Pressing {keys}", working=True)
                 for _ in range(max(1, min(int(_num(a.get("times"), 1)), 30))):
+                    self._check()
                     winput.press(keys)
                 return f"pressed {keys}"
             if kind == "open":
@@ -453,14 +545,11 @@ class Agent:
     def _type(self, text: str) -> str:
         shown = text.strip().replace("\n", " ")
         self.ui.status(f"Typing “{shown[:40]}{'…' if len(shown) > 40 else ''}”", working=True)
-
-        def interrupted():
-            return self.stop_event.is_set() or self.takeover.is_set() or not self._resume.is_set()
         # long texts go faster, so a paragraph doesn't take ten seconds
         delay = min(self.cfg.typing_delay_ms / 1000, 2.5 / max(len(text), 1))
         n = 0
         while n < len(text):
-            n += winput.type_text(text[n:], delay, should_stop=interrupted)
+            n += winput.type_text(text[n:], delay, should_stop=self._interrupted)
             self._check()        # waits here if the user paused us, then types the rest
         return f"typed {n} characters"
 
@@ -473,7 +562,7 @@ class Agent:
             webbrowser.open(target)
             self._wait_new_window(2.0)
             return f"opened {target} in the browser"
-        if os.path.isabs(target) and os.path.exists(target):
+        if SETTINGS_PAGE.match(target) or (os.path.isabs(target) and os.path.exists(target)):
             apps.launch(target)
             self._wait_new_window()
             return f"opened {target}"
@@ -518,16 +607,18 @@ def _num(v, default: float = 0) -> float:
     return float(v)
 
 
-def describe(a: dict) -> str:
+def describe(a: dict, full: bool = False) -> str:
+    """The action in words. `full` hides nothing, for when the user has to approve it."""
     kind = str(a.get("do", "")).lower()
     label = str(a.get("label") or "").strip()
     if kind == "type":
         t = str(a.get("text", ""))
-        shown = t.strip().replace("\n", " ")
+        shown, most = t.strip().replace("\n", " ↵ " if full else " "), 600 if full else 40
         enter = " and press Enter" if t.endswith("\n") else ""
-        return f"type “{shown[:40]}{'…' if len(shown) > 40 else ''}”{enter}"
+        return f"type “{shown[:most]}{'…' if len(shown) > most else ''}”{enter}"
     if kind == "key":
-        return f"press {a.get('keys', '')}"
+        times = f" {a['times']} times" if full and str(a.get("times") or 1) != "1" else ""
+        return f"press {a.get('keys', '')}{times}"
     if kind == "open":
         return f"open {a.get('target', '')}"
     if kind == "scroll":

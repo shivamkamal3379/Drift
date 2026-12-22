@@ -1,7 +1,10 @@
 """Model providers. Add a new one by implementing `Session` and registering it here."""
 from __future__ import annotations
 
+import base64
+import io
 import os
+import time
 
 from .base import BrainError, Session
 
@@ -32,6 +35,15 @@ def get_key(provider: str) -> str | None:
 
 
 def set_key(provider: str, key: str) -> None:
+    """Save a key where `get_key` will find it: a key in .env wins, so it is replaced there."""
+    from .. import envfile
+    env = PROVIDERS[provider][3]
+    if key and env and os.environ.get(env):
+        if envfile.set_in_windows(env) and os.environ[env] != key:
+            raise ValueError(f"{env} is set in Windows' environment variables, which come first. Change it there.")
+        if not envfile.set_in_windows(env):
+            envfile.set_value(env, key)
+        return
     import keyring
     if key:
         keyring.set_password(KEYRING_SERVICE, provider, key)
@@ -67,3 +79,46 @@ def make_session(cfg, system: str, work_dir) -> Session:
         raise BrainError(f"Set a base URL for provider {name!r} in Settings.")
     headers = {"X-Title": "Drift"} if name == "openrouter" else None
     return OpenAICompatSession(name, url, model, system, key, headers)
+
+
+def check(cfg, timeout: float = 90) -> str:
+    """Prove the model works *and can see*: show it a red square. Returns a short success line."""
+    from PIL import Image
+
+    from ..config import WORK_DIR
+    buf = io.BytesIO()
+    Image.new("RGB", (112, 112), (220, 20, 20)).save(buf, "PNG")
+    session = make_session(cfg, "Answer with one word.", WORK_DIR)
+    started = time.monotonic()
+    try:
+        reply = session.ask([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                         "data": base64.b64encode(buf.getvalue()).decode("ascii")}},
+            {"type": "text", "text": "What color is this picture? One English word."}], timeout=timeout)
+    finally:
+        session.kill()
+    if not any(w in reply.lower() for w in ("red", "crimson", "scarlet")):
+        raise BrainError(f"The model answered, but it couldn't see the test picture (it said “{reply.strip()[:60]}”). "
+                         "Drift needs a model that accepts images.")
+    return f"Connected ✓ It can see. ({time.monotonic() - started:.1f} s)"
+
+
+def list_models(provider: str, key: str | None = None, base_url: str = "", timeout: float = 15) -> list[str]:
+    """Model ids the provider offers, only those that accept images where it says so."""
+    from .http import request_json
+    key = key or get_key(provider)
+    if provider == "gemini":
+        data = request_json("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", None,
+                            {"x-goog-api-key": key or ""}, timeout)
+        return sorted(m["name"].removeprefix("models/") for m in data.get("models", [])
+                      if "generateContent" in m.get("supportedGenerationMethods", []))
+    url = (base_url or PROVIDERS[provider][2]).rstrip("/")
+    if not url:
+        raise BrainError("Enter the server's base URL first.")
+    data = request_json(url + "/models", None, {"Authorization": f"Bearer {key}"} if key else {}, timeout)
+    out = []
+    for m in data.get("data") or []:
+        inputs = (m.get("architecture") or {}).get("input_modalities")
+        if inputs is None or "image" in inputs:
+            out.append(str(m.get("id")))
+    return sorted(out)

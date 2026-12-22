@@ -5,6 +5,7 @@ import math
 import os
 import threading
 import time
+from dataclasses import asdict
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QConicalGradient, QDesktopServices, QPainter, QRadialGradient
@@ -13,8 +14,8 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFor
                                QWidget)
 
 from . import envfile, startup
-from .config import WORK_DIR, Config
-from .providers import PROVIDERS, make_session
+from .config import Config
+from .providers import PROVIDERS, check, list_models
 from .providers.claude_cli import find_claude
 
 QSS = """
@@ -87,12 +88,68 @@ def _hint(text: str, name: str = "hint") -> QLabel:
     return lab
 
 
+class ModelBox(QWidget):
+    """A model field you can type in, or fill from the provider's own list."""
+
+    listed = Signal(list, str)
+
+    def __init__(self, text: str, ask):
+        super().__init__()
+        self._ask = ask            # () -> (provider, key, base url)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.box = QComboBox()
+        self.box.setEditable(True)
+        self.box.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.box.setCurrentText(text)
+        self.button = QPushButton("Show models")
+        self.button.setObjectName("link")
+        self.button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.button.clicked.connect(self._load)
+        self.listed.connect(self._show)
+        lay.addWidget(self.box, 1)
+        lay.addWidget(self.button)
+
+    def text(self) -> str:
+        return self.box.currentText().strip()
+
+    def set_placeholder(self, text: str) -> None:
+        self.box.lineEdit().setPlaceholderText(text)
+
+    def _load(self) -> None:
+        self.button.setEnabled(False)
+        self.button.setText("Loading…")
+        args = self._ask()
+
+        def run():
+            try:
+                self.listed.emit(list_models(*args), "")
+            except Exception as e:
+                self.listed.emit([], str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _show(self, models: list, error: str) -> None:
+        self.button.setEnabled(True)
+        self.button.setText("Show models")
+        self.button.setToolTip(error)
+        if not models:
+            self.window().show_status(error or "The server lists no models.", ok=False)
+            return
+        current = self.text()
+        self.box.clear()
+        self.box.addItems(models)
+        self.box.setCurrentText(current)
+        self.window().show_status(f"{len(models)} models. Pick one that accepts images.")
+        self.box.showPopup()
+
+
 class SetupWizard(QDialog):
     tested = Signal(bool, str)
 
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg
+        self._before = asdict(cfg)       # put back if the user leaves without a working model
         self.setWindowTitle("Set up Drift")
         self.setStyleSheet(QSS)
         self.setMinimumWidth(600)
@@ -212,7 +269,9 @@ class SetupWizard(QDialog):
         self.api_key = QLineEdit()
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("API key", self.api_key)
-        self.api_model = QLineEdit(self.cfg.model if self.cfg.provider in API_PROVIDERS else "")
+        self.api_model = ModelBox(self.cfg.model if self.cfg.provider in API_PROVIDERS else "", lambda: (
+            API_PROVIDERS[self.api_prov.currentIndex()], self.api_key.text().strip(), self.api_url.text().strip()
+            if API_PROVIDERS[self.api_prov.currentIndex()] == "openai-compatible" else ""))
         form.addRow("Model", self.api_model)
         self.api_url = QLineEdit(self.cfg.base_url if self.cfg.provider == "openai-compatible" else "")
         self.api_url.setPlaceholderText("https://your-server/v1")
@@ -229,7 +288,8 @@ class SetupWizard(QDialog):
         _, dmodel, _, env, _ = PROVIDERS[p]
         have = bool(os.environ.get(env))
         self.api_key.setPlaceholderText("already set (leave empty to keep)" if have else f"paste your {env}")
-        self.api_model.setPlaceholderText(f"default: {dmodel}" if dmodel else "required: any vision model id")
+        self.api_model.set_placeholder(f"default: {dmodel}" if dmodel else "any model that accepts images")
+        self.api_model.button.setVisible(p != "anthropic")
         self.api_url.setEnabled(p == "openai-compatible")
         self.api_note.setText(f"Your key is saved as {env} in {envfile.env_path()}. That file is in .gitignore "
                               "and never leaves your PC, except to the provider itself.")
@@ -242,8 +302,9 @@ class SetupWizard(QDialog):
         if self.cfg.provider in LOCAL_PROVIDERS:
             self.loc_prov.setCurrentIndex(LOCAL_PROVIDERS.index(self.cfg.provider))
         form.addRow("Server", self.loc_prov)
-        self.loc_model = QLineEdit(self.cfg.model if self.cfg.provider in LOCAL_PROVIDERS else "")
-        self.loc_model.setPlaceholderText("e.g. qwen2.5vl")
+        self.loc_model = ModelBox(self.cfg.model if self.cfg.provider in LOCAL_PROVIDERS else "", lambda: (
+            LOCAL_PROVIDERS[self.loc_prov.currentIndex()], None, self.loc_url.text().strip()))
+        self.loc_model.set_placeholder("e.g. qwen2.5vl")
         form.addRow("Model", self.loc_model)
         self.loc_url = QLineEdit(self.cfg.base_url if self.cfg.provider in LOCAL_PROVIDERS else "")
         form.addRow("Base URL", self.loc_url)
@@ -270,10 +331,12 @@ class SetupWizard(QDialog):
             env = PROVIDERS[p][3]
             key = self.api_key.text().strip()
             if key:
+                if envfile.set_in_windows(env) and os.environ[env] != key:
+                    return f"{env} is set in Windows' environment variables, which come first. Change it there."
                 envfile.set_value(env, key)
             elif not os.environ.get(env):
                 return f"Paste your {PROVIDERS[p][0]} key first."
-            c.provider, c.model = p, self.api_model.text().strip()
+            c.provider, c.model = p, self.api_model.text()
             c.base_url = self.api_url.text().strip() if p == "openai-compatible" else ""
             if not c.model and not PROVIDERS[p][1]:
                 return "Enter a model id that accepts images."
@@ -281,7 +344,7 @@ class SetupWizard(QDialog):
                 return "Enter the server's base URL."
         else:
             p = LOCAL_PROVIDERS[self.loc_prov.currentIndex()]
-            c.provider, c.model, c.base_url = p, self.loc_model.text().strip(), self.loc_url.text().strip()
+            c.provider, c.model, c.base_url = p, self.loc_model.text(), self.loc_url.text().strip()
             if not c.model and not PROVIDERS[p][1]:
                 return "Enter the model you loaded."
         return None
@@ -289,29 +352,23 @@ class SetupWizard(QDialog):
     def _test(self) -> None:
         err = self._apply()
         if err:
-            self._show(err, ok=False)
+            self.show_status(err, ok=False)
             return
         self.go.setEnabled(False)
         slow = " Claude Code can take ~10 s on its first start." if self.cfg.provider == "claude-cli" else ""
-        self._show("Testing the model…" + slow)
+        self.show_status("Testing the model…" + slow)
         cfg = self.cfg
 
         def run():
             try:
-                sess = make_session(cfg, "Reply with exactly: ok", WORK_DIR)
-                t0 = time.monotonic()
-                try:
-                    reply = sess.ask([{"type": "text", "text": "Say ok."}], timeout=120)
-                finally:
-                    sess.kill()
-                self.tested.emit(True, f"Connected ✓  ({time.monotonic() - t0:.1f} s, said “{reply.strip()[:30]}”)")
+                self.tested.emit(True, check(cfg, timeout=120))
             except Exception as e:
                 self.tested.emit(False, str(e))
         threading.Thread(target=run, daemon=True).start()
 
     def _on_tested(self, ok: bool, msg: str) -> None:
         self.go.setEnabled(True)
-        self._show(msg, ok=ok)
+        self.show_status(msg, ok=ok)
         if not ok:
             return
         self.cfg.setup_done = True
@@ -322,7 +379,12 @@ class SetupWizard(QDialog):
             pass
         QTimer.singleShot(700, self.accept)
 
-    def _show(self, text: str, ok: bool | None = None) -> None:
+    def reject(self) -> None:
+        for k, v in self._before.items():
+            setattr(self.cfg, k, v)
+        super().reject()
+
+    def show_status(self, text: str, ok: bool | None = None) -> None:
         self.status.setObjectName({True: "ok", False: "bad", None: "hint"}[ok])
         self.status.setStyleSheet("")
         self.status.style().unpolish(self.status)

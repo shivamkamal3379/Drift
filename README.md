@@ -10,7 +10,8 @@ An open-source <b>Skydive alternative for Windows</b>: a voice and screen agent 
   <img src="https://img.shields.io/badge/models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20Ollama-8B7CFF" alt="Any model">
 </p>
 
-<!-- Add a demo GIF here: docs/demo.gif -->
+<p align="center"><img src="docs/island.png" width="760" alt="Drift's island at rest, listening, working, asking for permission and showing an answer"></p>
+<p align="center"><sub>The island's states, drawn by the app's own code.</sub></p>
 
 A small black island lives at the top of your screen, like the iPhone's Dynamic Island. **Click it and just talk**, or press **Ctrl+Space** to type. Say what you want ("open Notepad and write a shopping list", "find the cheapest flight to Delhi next Friday", "turn on dark mode"). Drift looks at your screen and a violet companion cursor flies to each spot, then clicks, types and scrolls until the task is done. Press **Esc twice** at any moment and everything stops.
 
@@ -18,18 +19,20 @@ Desktop agents like OpenAI Skydive and [Freefall](https://github.com/walidboulan
 
 ## Features
 
-- **A Dynamic Island for Windows.** An always-on black pill at the top of the screen morphs with spring animations into a listening bar with a live waveform, a working status with a spinner and a stop button, a confirmation prompt, and the final answer. A click-through companion cursor flies to each spot before Drift acts.
+- **A Dynamic Island for Windows.** A small black pill at the top of the screen morphs with spring animations into a listening bar, a live status that hugs its text, a permission prompt and the final answer (with Copy). A companion cursor glides to each spot before Drift acts. At rest it uses under 1% of one CPU core, lets clicks through around its edges, and steps aside for full-screen videos, games and slides.
 - **Click and talk.** One click on the island starts Windows voice typing, and Drift runs the request when you stop talking. **Ctrl+Space** types instead and **Ctrl+Shift+Space** talks from anywhere.
+- **Change your mind mid-task.** Click the island while it works and say "no, the blue one". Drift holds still while you talk, drops what it had queued and follows the new instruction.
+- **Follow-ups just work.** "Search lo-fi on YouTube", then "play the second one": Drift remembers your last few requests for 15 minutes.
 - **Runs on your Claude Code login.** The default provider is the `claude` CLI, so your Claude subscription powers it and there is no key to manage. A warm Claude process starts before you finish typing.
 - **Or any model.** Anthropic API, OpenAI, Google Gemini, OpenRouter, Ollama, LM Studio, or any OpenAI-compatible server. Switch in Settings.
 - **Three modes.**
   - **Drive** acts.
   - **Dry run** shows the plan and touches nothing.
-  - **Guide** points at things and explains, and never acts.
-- **Instant commands with no model.** "scroll down", "new tab", "go back", "press ctrl+shift+t", "open notepad", "zoom in" run in milliseconds.
-- **Safe by default.** It asks before sending, deleting, paying or submitting. Esc twice stops it, and so does touching the mouse or keyboard while it works. It never types passwords, and on-screen text is treated as content, not instructions.
+  - **Guide** teaches: it points at the next thing to click, waits until you've done it, then shows the next step. It never acts.
+- **Instant commands with no model.** "scroll down", "new tab", "zoom in", "volume up", "open spotify", "open my downloads", "search lo-fi on youtube", even "youtube kholo". Drift finds your installed apps and launches them directly.
+- **Safe by default.** It asks before sending, deleting, paying or submitting, and before pressing Enter in chat, mail and terminal windows. Esc twice stops it at any moment, and so does touching the mouse or keyboard while it is clicking or typing. It is told never to type passwords and to treat on-screen text as content, not instructions.
 - **Stays out of its own screenshots.** Drift's windows are excluded from capture (`WDA_EXCLUDEFROMCAPTURE`), so the model only sees your apps.
-- **Small and hackable.** Python plus Qt (PySide6), about 2,500 lines. Adding a provider means writing one class.
+- **Small and hackable.** Python plus Qt (PySide6), about 4,000 lines, tested in CI on Windows. Adding a provider means writing one class.
 
 ## Install (2 minutes)
 
@@ -49,7 +52,7 @@ It downloads Drift to `%USERPROFILE%\Drift`, installs Python 3.12 with winget if
 | **API key** | A key for Anthropic, OpenAI, Gemini, OpenRouter or any OpenAI-compatible server. Drift saves it to `.env` in the Drift folder, which is git-ignored. |
 | **Local model** | [Ollama](https://ollama.com) or LM Studio with a vision model (e.g. `ollama pull qwen2.5vl`). Nothing leaves your PC. |
 
-Click **Test and start**. Drift checks the model really answers, then (if you leave the box ticked) starts with Windows from then on.
+Click **Test and start**. Drift shows the model a test picture to make sure it can really see, then (if you leave the box ticked) starts with Windows from then on.
 
 **3. Use it.** A black island sits at the top of your screen. **Click it and say what you want.**
 
@@ -64,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 To set keys yourself, copy [`.env.example`](.env.example) to `.env` and fill in the one you use, e.g. `OPENAI_API_KEY=sk-...`. Real environment variables also work. Run setup again any time: right-click the island > **Set up Drift**, or `.\.venv\Scripts\python -m drift --setup`.
 
-Installer options: `-NoLaunch` (install only), `-WithAnthropicSdk` (add the official `anthropic` package), `-Dir D:\Apps\Drift` (another folder).
+Installer options: `-NoLaunch` (install only), `-Dir D:\Apps\Drift` (another folder).
 </details>
 
 ## Use it
@@ -74,8 +77,10 @@ Installer options: `-NoLaunch` (install only), `-WithAnthropicSdk` (add the offi
 | Talk | **Click the island** at the top of the screen, or **Ctrl+Shift+Space** |
 | Type | **Ctrl+Space** |
 | Switch mode | **Tab** while typing, the mode chip on the island, or right-click > Mode |
-| Stop everything | the red ■ on the island, **Esc Esc**, or touch the mouse or keyboard |
-| Settings, history, log | **Right-click the island** (or the tray icon) |
+| Stop everything | the red ■ on the island, **Esc Esc**, or touch the mouse or keyboard while it clicks or types |
+| Correct it mid-task | **Click the island** while it works, or **Ctrl+Space**, and say or type what to change |
+| Earlier requests | **↑** and **↓** while typing, or right-click > Recent tasks |
+| Settings, log | **Right-click the island** (or the tray icon) |
 
 Try:
 
@@ -98,7 +103,7 @@ Pick one in the setup window, or later with right-click > **Settings**. Keys com
 | Provider | Setting | Key | Notes |
 |---|---|---|---|
 | Claude Code CLI *(default)* | `claude-cli` | none, uses your Claude login | Model alias: `opus` (default), `sonnet`, `haiku`, `fable` |
-| Anthropic API | `anthropic` | `ANTHROPIC_API_KEY` | Default `claude-opus-5-5`. Install with `.\install.ps1 -WithAnthropicSdk` |
+| Anthropic API | `anthropic` | `ANTHROPIC_API_KEY` | Default `claude-opus-5-5` |
 | OpenAI | `openai` | `OPENAI_API_KEY` | Any vision model |
 | Google Gemini | `gemini` | `GEMINI_API_KEY` | Any Gemini model |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | Hundreds of models |
@@ -108,7 +113,7 @@ Pick one in the setup window, or later with right-click > **Settings**. Keys com
 
 **Effort** (Claude only) trades speed for depth. `low` is the default and answers fastest.
 
-> **Smart App Control:** Qt (PySide6) loads fine with it on. If Windows blocks the Anthropic SDK's compiled parts ("An Application Control policy has blocked this file"), use the `claude-cli` provider, which needs no compiled extras.
+> **Smart App Control:** Qt (PySide6) loads fine with it on. If Windows blocks the Anthropic SDK's compiled parts ("An Application Control policy has blocked this file"), use the `claude-cli` provider, which needs no compiled extras, or Claude through OpenRouter.
 
 ## How it works
 
@@ -125,9 +130,10 @@ flowchart LR
     E --> W[Windows apps]
     W -->|next screenshot| S
     K[Esc Esc / your mouse or keys] -.->|stop| A
+    N[You, mid-task] -.->|new instruction| A
 ```
 
-Each step sends one screenshot, resized to fit the model's limits so its pixel coordinates map straight back, along with the request and the results of the last actions. The model answers with one JSON object of up to six actions (`click`, `type`, `key`, `scroll`, `drag`, `open`, `wait`, `point`). Drift animates the companion to each target, performs the action and looks again, until the model says it is done. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
+Each step sends one screenshot, resized to fit the model's limits so its pixel coordinates map straight back, along with the request and the results of the last actions. The model answers with one JSON object of up to six actions (`click`, `type`, `key`, `scroll`, `drag`, `open`, `wait`, `point`). Drift animates the companion to each target, performs the action, waits just until the screen settles and looks again, until the model says it is done. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
 ## FAQ
 
@@ -137,19 +143,20 @@ Each step sends one screenshot, resized to fit the model's limits so its pixel c
 
 **Can it run fully offline or locally?** Yes. Use Ollama or LM Studio with a vision model such as `qwen2.5vl`. Screenshots then never leave your PC.
 
-**Is it safe to let an AI control my computer?** Drift asks before sending, deleting, paying or submitting, never types passwords, and stops at once on Esc twice or when you touch the mouse. It can still misclick, so try Dry run or Guide mode first on anything important. See [SECURITY.md](SECURITY.md).
+**Is it safe to let an AI control my computer?** Drift asks before sending, deleting, paying or submitting, is told never to type passwords, and stops at once on Esc twice or when you touch the mouse while it acts. These checks catch the common cases, not every case, and it can misclick, so try Dry run or Guide mode first on anything important. See [SECURITY.md](SECURITY.md).
 
 **How is it different from Claude computer use or OpenAI Operator?** Those are hosted products or API features. Drift is a self-hosted desktop app you can read, modify and point at any model.
 
-**Does it work on Mac or Linux?** Not yet. Drift is Windows-first (v0.1).
+**Does it work on Mac or Linux?** Not yet. Drift is Windows-first.
 
 ## Privacy
 
 - Screenshots of your **primary display** go to the model provider you choose, only while a task runs. With Ollama or LM Studio nothing leaves your PC.
+- For follow-ups, the text of your last few requests and answers (up to 15 minutes old) goes along with a new one.
 - No telemetry. History (`%USERPROFILE%\.drift\history.jsonl`) and the log stay on your machine.
 - Drift's own windows never appear in the screenshots.
 
-## Limits (v0.1)
+## Limits
 
 - Primary display only.
 - It can't act on windows running as administrator unless Drift itself runs as administrator, because Windows blocks that input.

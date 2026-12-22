@@ -12,6 +12,13 @@ from .providers import BrainError, Session, make_session  # noqa: F401  (re-expo
 log = logging.getLogger("drift.brain")
 
 
+MAX_SPARE_AGE = 3600
+
+
+def _usable(s: Session | None) -> bool:
+    return bool(s and s.alive() and time.monotonic() - getattr(s, "started", 0) < MAX_SPARE_AGE)
+
+
 class Brain:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -33,7 +40,7 @@ class Brain:
             with self._lock:
                 if self._closed:
                     return
-                if self._spare and self._spare.alive() and self._spare_key == self._key():
+                if _usable(self._spare) and self._spare_key == self._key():
                     return
                 if self._spare:
                     self._spare.kill()
@@ -48,7 +55,7 @@ class Brain:
     def take(self) -> Session:
         with self._lock:
             s, key, self._spare = self._spare, self._spare_key, None
-        if s and s.alive() and key == self._key() and time.monotonic() - getattr(s, "started", 0) < 3600:
+        if _usable(s) and key == self._key():
             return s
         if s:
             s.kill()

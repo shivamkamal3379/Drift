@@ -65,15 +65,20 @@ class Shot:
                 round((sy - self.top) * self.img_h / self.height))
 
 
+def _primary(monitors: list[dict]) -> dict:
+    """Windows puts the primary display at (0, 0); it isn't always first in the list."""
+    return next((m for m in monitors[1:] if m["left"] == 0 and m["top"] == 0), monitors[1])
+
+
 def primary_monitor() -> dict:
     with mss.MSS() as m:
-        mon = m.monitors[1]
+        mon = _primary(m.monitors)
         return {"left": mon["left"], "top": mon["top"], "width": mon["width"], "height": mon["height"]}
 
 
 def _grab() -> tuple[dict, Image.Image]:
     with mss.MSS() as m:
-        mon = m.monitors[1]
+        mon = _primary(m.monitors)
         raw = m.grab(mon)
     return mon, Image.frombuffer("RGB", raw.size, raw.bgra, "raw", "BGRX", 0, 1)
 

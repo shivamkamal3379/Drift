@@ -1,6 +1,6 @@
 # Architecture
 
-Drift is one Python process with four threads. Everything Windows-specific goes through `ctypes`, so there are no compiled dependencies of its own.
+Drift is one Python process with a few threads. Everything Windows-specific goes through `ctypes`, so there are no compiled dependencies of its own.
 
 ```
 drift/
@@ -15,6 +15,7 @@ drift/
   winput.py        SendInput keyboard and mouse, key-combo parsing, Unicode typing
   hooks.py         RegisterHotKey + WH_KEYBOARD_LL on their own thread (Esc twice, takeover)
   win32ui.py       window styles: click-through, excluded from capture, focus handling
+  apps.py          installed apps, known folders and sites by name ("vs code" -> Visual Studio Code)
   instant.py       instant commands that need no model
   brain.py         hands out model sessions, keeps a Claude CLI process warm
   providers/       one file per model backend
@@ -43,17 +44,27 @@ drift/
    {"say": "Opening Notepad", "actions": [{"do": "open", "target": "notepad"}], "done": false, "answer": ""}
    ```
 5. Each action:
-   - **confirm:** if it is marked `risky`, its label matches a risky word, or it is Shift+Delete or Alt+F4, the command bar asks Allow/Deny.
+   - **confirm** (`Agent._is_risky`): the island asks Allow/Deny when the model marks the action `risky`, its label reads like sending, deleting, paying or submitting, it is Shift+Delete, Alt+F4 or Win+L, it presses Enter in a chat, mail or terminal window, it presses Delete in File Explorer or mail, or it opens a program by path or runs a command. Asking takes the focus and closes menus, so after Allow, Drift checks that the same window is in front and the target still looks the same; if not, it goes back for another look and doesn't ask twice.
    - **fly:** the companion animates to the target and the agent thread waits for the animation.
    - **execute** through `winput`.
    While Drift acts, `ui.passthrough(True)` makes the island click-through, so a click under it reaches the app.
-6. The agent waits `settle_seconds` and repeats until `done`, `max_steps`, a stop or a takeover.
+6. The agent waits until the screen stops changing (`_settle`, at most `settle_max` seconds). If nothing changed at all, the model is told so. Then it repeats until `done`, `max_steps`, a stop or a takeover.
+
+If a model session dies mid-task, `_ask` starts one new session with a recap and carries on.
+
+## Talking to it mid-task
+
+Opening the island while a task runs calls `Agent.pause()`; the agent thread holds in `_check()`, which it passes between and inside actions. Submitting calls `resume(text)`: `_check()` raises `Replan`, the queued actions are dropped, and the next step carries the new instruction. Leaving the box with Esc calls `resume()` and the task goes on where it was, even halfway through typing.
+
+## Drawing
+
+Both windows redraw only the area that changed and run their 60 fps timer only while something moves. The overlay is hidden when it has nothing to show. The island polls the cursor and is click-through (`WS_EX_TRANSPARENT`) unless the cursor is on the visible pill.
 
 ## Stopping
 
 - **Esc twice** (user keystrokes only; injected events carry `LLKHF_INJECTED`) sets the stop event, kills the model process and cancels an open confirmation.
-- **Keyboard takeover:** any user key while Drift is injecting input.
-- **Mouse takeover:** the cursor is more than 40 px from where Drift last put it.
+- **Keyboard takeover:** any user key while Drift is injecting input, except bare modifiers, media keys and Drift's own shortcuts.
+- **Mouse takeover:** while Drift is acting, the cursor moves more than 40 px from where Drift last put it. You can move it freely while the model thinks.
 - Held modifiers are released when a task ends, whatever the reason.
 
 ## Providers
@@ -85,4 +96,4 @@ With no tools, no MCP servers and no settings, the CLI is a pure vision model. E
 
 1. Describe it in `prompts.SYSTEM_PROMPT`.
 2. Handle it in `Agent._perform` and `describe()`.
-3. Add a test in `tests/test_core.py`.
+3. Add a test in `tests/test_agent.py`, which runs the loop against a fake screen and a scripted model.

@@ -106,7 +106,6 @@ class Island(QWidget):
         self.hwnd = 0
         self.acting = False       # the agent is clicking: let everything fall through
         self.solid = True         # the window takes clicks right now (the cursor is on the pill)
-        self._style_lock = threading.Lock()
         self._old_text, self._text_t = "", 0.0
         self._shown = ""          # self.text shortened to fit
         self._copied = 0.0
@@ -146,6 +145,9 @@ class Island(QWidget):
         self._voice_timer.setInterval(200)
         self._voice_timer.timeout.connect(self._voice_tick)
         self._voice = {"on": False, "t": 0.0, "start": 0.0}
+        self._voice_id = 0        # each time we listen; a late timer of an earlier one does nothing
+        self._pending: tuple[str, bool] | None = None      # a result that came while the user was typing
+        self._had_focus = False
         self._confirm_done = None
         self._confirm_fg = 0
         self.place()
@@ -285,6 +287,7 @@ class Island(QWidget):
         fg = win32ui.foreground()
         if fg and not win32ui.same_process(fg):
             self.ui.prev_fg = fg
+        self._pending, self._had_focus = None, False
         self.set_state("listen" if voice else "type")
         self.edit.clear()
         self._recall = self.ui.recent_tasks()
@@ -295,18 +298,36 @@ class Island(QWidget):
         if self.ui.brain:
             self.ui.brain.prewarm()
         if voice:
-            QTimer.singleShot(260, self._start_voice)
+            self._voice_id += 1
+            QTimer.singleShot(260, lambda n=self._voice_id: self._start_voice(n))
 
-    def _start_voice(self) -> None:
+    def _start_voice(self, voice_id: int) -> None:
         from . import winput
+        if self.state != "listen" or voice_id != self._voice_id:
+            return                           # closed again meanwhile: Win+H would go to the user's app
+        if winput.modifiers_down():          # Ctrl+Shift+Space still held would make it Ctrl+Shift+Win+H
+            QTimer.singleShot(50, lambda: self._start_voice(voice_id))
+            return
         self.edit.setFocus()
         self._voice.update(on=True, t=time.monotonic(), start=time.monotonic())
         try:
             winput.press("win+h")
         except OSError as e:
-            self.set_state("answer", f"Couldn't start voice typing: {e}", icon="✕", hold=6)
+            log.warning("voice typing did not start: %s", e)
+            self.type_by_hand()
+            self.edit.setPlaceholderText("Voice typing didn't start. Type here instead")
             return
         self._voice_timer.start()
+
+    def type_by_hand(self) -> None:
+        """The user reached for the keyboard while we listened: from now on only Enter sends."""
+        if self.state != "listen":
+            return
+        self._voice["on"] = False
+        self._voice_timer.stop()
+        self.state = "type"
+        self.edit.setPlaceholderText(self._placeholder())
+        self._wake()
 
     def _on_text(self) -> None:
         if self._voice["on"]:
@@ -329,17 +350,39 @@ class Island(QWidget):
             self._voice_timer.stop()
             self.close_input()
 
-    def close_input(self) -> None:
+    def close_input(self, refocus: bool = True) -> None:
         self._voice["on"] = False
         self.edit.clear()
+        pending, self._pending = self._pending, None
         if self._busy():
             self.set_state("work", self.ui.last_status or "Continuing…")
+        elif pending:
+            self._set_answer(*pending)
         else:
             self.set_state("idle")
-        if self.ui.prev_fg:
+        if refocus and self.ui.prev_fg:
             win32ui.force_foreground(self.ui.prev_fg)
         if self.ui.agent:
             self.ui.agent.resume()
+
+    def show_answer(self, answer: str, ok: bool) -> None:
+        if self.state in ("listen", "type"):
+            self._pending = (answer, ok)     # never wipe what the user is typing; shown if they close the box
+            self.edit.setPlaceholderText(self._placeholder())
+        else:
+            self._set_answer(answer, ok)
+
+    def _set_answer(self, answer: str, ok: bool) -> None:
+        self.set_state("answer", answer, icon="✓" if ok else "✕", hold=min(30, 5 + len(answer) / 14))
+
+    def watch_focus(self, ours: bool) -> None:
+        """Clicking away from an empty box closes it, so a paused task goes on."""
+        if self.state != "type":
+            self._had_focus = False
+        elif ours:
+            self._had_focus = True
+        elif self._had_focus and not self.edit.text().strip():
+            self.close_input(refocus=False)
 
     def _submit(self) -> None:
         task = self.edit.text().strip()
@@ -348,6 +391,7 @@ class Island(QWidget):
         if not task:
             return
         self._voice["on"] = False
+        self._pending = None
         self.edit.clear()
         steering = self._busy()
         self.set_state("work", "Got it…" if steering else "Starting…")
@@ -368,6 +412,7 @@ class Island(QWidget):
                 self.ui.cycle_mode()
                 return True
             if ev.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and self._recall:
+                self.type_by_hand()          # browsing old tasks must not run one
                 step = -1 if ev.key() == Qt.Key.Key_Up else 1
                 self._recall_i = max(0, min(len(self._recall), self._recall_i + step))
                 self.edit.setText(self._recall[self._recall_i] if self._recall_i < len(self._recall) else "")
@@ -397,7 +442,6 @@ class Island(QWidget):
     def _finish_confirm(self, ok: bool) -> None:
         done, self._confirm_done = self._confirm_done, None
         fg = self._confirm_fg
-        self.state = "work"
         self.set_state("work", "Allowed, continuing…" if ok else "Declined")
         if fg and not win32ui.same_process(fg):
             win32ui.force_foreground(fg)
@@ -427,17 +471,15 @@ class Island(QWidget):
             typing = self.edit.isVisible() and self.edit.geometry().contains(pos.toPoint())
             self.setCursor(Qt.CursorShape.IBeamCursor if typing else Qt.CursorShape.PointingHandCursor)
 
+    # Only the GUI thread may change window styles: Windows sends it a message and waits for the answer.
     def _set_solid(self, solid: bool) -> None:
-        with self._style_lock:
-            self.solid = solid
-            if self.hwnd:
-                win32ui.set_click_through(self.hwnd, self.acting or not solid)
+        self.solid = solid
+        if self.hwnd:
+            win32ui.set_click_through(self.hwnd, self.acting or not solid)
 
     def set_acting(self, on: bool) -> None:
-        with self._style_lock:
-            self.acting = on
-            if self.hwnd:
-                win32ui.set_click_through(self.hwnd, on or not self.solid)
+        self.acting = on
+        self._set_solid(self.solid)
 
     def mousePressEvent(self, ev):
         pos = ev.position()
@@ -474,7 +516,8 @@ class Island(QWidget):
             if self.state == "type":
                 self.state = "listen"
                 self.edit.setPlaceholderText(self._placeholder())
-                self._start_voice()
+                self._voice_id += 1
+                self._start_voice(self._voice_id)
             else:
                 self.close_input()
 
@@ -1033,8 +1076,8 @@ class SettingsDialog(QDialog):
             self.key_hint.setText("Uses your Claude Code login. No key needed.")
         else:
             saved = "A key is saved. " if self._get_key(p) else ""
-            src = f"{env} or " if env else ""
-            self.key_hint.setText(f"{saved}Read from {src}Windows Credential Manager, where keys typed here are kept.")
+            where = f"your .env file if it already has {env}, otherwise in " if env else ""
+            self.key_hint.setText(f"{saved}A key typed here is kept in {where}Windows Credential Manager.")
 
     def save(self) -> bool:
         from .providers import set_key
@@ -1074,16 +1117,9 @@ class SettingsDialog(QDialog):
         cfg = self.ui.cfg
 
         def run():
-            from .config import WORK_DIR
-            from .providers import make_session
+            from .providers import check
             try:
-                s = make_session(cfg, "Reply with exactly: ok", WORK_DIR)
-                t0 = time.monotonic()
-                try:
-                    r = s.ask([{"type": "text", "text": "Say ok."}], timeout=90)
-                finally:
-                    s.kill()
-                msg = f"Works ✓ ({time.monotonic() - t0:.1f} s): {r.strip()[:60]}"
+                msg = check(cfg)
             except Exception as e:
                 msg = f"Failed: {e}"
             self.ui.post(lambda: self.status.setText(msg))
@@ -1167,8 +1203,11 @@ class UI:
 
     def _track_foreground(self) -> None:
         fg = win32ui.foreground()
-        if fg and not win32ui.same_process(fg):
-            self.prev_fg = fg
+        if fg:
+            ours = win32ui.same_process(fg)
+            if not ours:
+                self.prev_fg = fg
+            self.island.watch_focus(ours)
         full = self.cfg.hide_in_fullscreen and self.island.state == "idle" and win32ui.is_fullscreen(fg)
         if full == self.island.isVisible():
             self.island.setVisible(not full)
@@ -1331,7 +1370,10 @@ class UI:
 
     def passthrough(self, on: bool) -> None:
         """Let Drift's own clicks fall through the island while it acts."""
-        self.island.set_acting(on)
+        if on:
+            self.call(self.island.set_acting, True, timeout=2)      # must be so before the click
+        else:
+            self.post(self.island.set_acting, False)
 
     def confirm(self, question: str) -> bool:
         def start():
@@ -1348,8 +1390,7 @@ class UI:
         def _do():
             self.island.step = 0
             self.last_status = ""
-            self.island.set_state("answer", answer, icon="✓" if ok else "✕",
-                                  hold=min(30, 5 + len(answer) / 14))
+            self.island.show_answer(answer, ok)
             self.overlay.fade_companion()
             marks = self.overlay.marks
             QTimer.singleShot(12000, marks.clear)

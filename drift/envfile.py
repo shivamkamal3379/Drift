@@ -16,6 +16,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 
 
+_ours: set[str] = set()       # variables whose value came from a .env file
+
+
+def set_in_windows(key: str) -> bool:
+    """True if the variable comes from Windows itself, which wins over anything Drift saves."""
+    return bool(os.environ.get(key)) and key not in _ours
+
+
 def env_path() -> Path:
     """Where Drift writes keys: the checkout's .env, or ~/.drift/.env for a pip install."""
     if (REPO_ROOT / "pyproject.toml").exists() and os.access(REPO_ROOT, os.W_OK):
@@ -51,6 +59,7 @@ def load() -> list[Path]:
         for k, v in values.items():
             if v and not os.environ.get(k):
                 os.environ[k] = v
+                _ours.add(k)
         loaded.append(path)
     return loaded
 
@@ -71,4 +80,5 @@ def set_value(key: str, value: str, path: Path | None = None) -> Path:
         lines.append(new)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.environ[key] = value
+    _ours.add(key)
     return path
